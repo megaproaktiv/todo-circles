@@ -1,0 +1,9 @@
+# Build output
+/target/
+/dist/
+
+# Test pictures from picture checks
+/shots/
+
+# macOS
+.DS_Store
