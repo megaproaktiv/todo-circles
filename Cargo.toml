@@ -1,0 +1,30 @@
+[package]
+name = "circle-todo"
+version = "0.11.0"
+edition = "2021"
+
+[[bin]]
+name = "circle-todo"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.32", default-features = true }
+egui = "0.32"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+dirs = "6"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
+tray-icon = "0.21"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSGeometry", "NSDictionary", "NSOperation", "block2"] }
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+
+[profile.release]
+opt-level = 3
