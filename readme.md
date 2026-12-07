@@ -11,7 +11,11 @@ task dragged into the week, and a task being finished.
 
 ![Circle-ToDo in the afternoon](docs/img/03-afternoon.png)
 
-**Version 0.12.0** · what changed in each release: [CHANGELOG.md](CHANGELOG.md)
+**Version 0.13.0** · what changed in each release: [changelog.md](changelog.md)
+
+**Download:** the latest packages are on the repository's *Releases* page: a `.dmg` for macOS
+(Apple silicon), a `.zip` for Windows and a `.tar.gz` for Linux. Dragging files, links, e-mails and
+appointments in, dragging tasks out to Outlook and the menu-bar icon are macOS only.
 
 ---
 
@@ -196,7 +200,10 @@ own due time and description.
 ## For developers
 
 * Build and run: `cargo run --release` (Rust, eframe/egui).
-* Release: `packaging/make-dmg.sh --install` builds `dist/Circle-ToDo-<version>.dmg` and installs
+* Release packages: a new version tag (`v0.13.0`) sent to GitHub starts the
+  GitHub Actions workflow `.github/workflows/release.yml`, which builds macOS, Windows and Linux
+  packages and publishes them as a release with the notes from `changelog.md`.
+* Local Mac release: `packaging/make-dmg.sh --install` builds `dist/Circle-ToDo-<version>.dmg` and installs
   the app from it into Applications.
 * Mac app: `packaging/make-mac-app.sh` builds `dist/Circle-ToDo.app` and copies it into Applications
   (`--no-install` to only build it).

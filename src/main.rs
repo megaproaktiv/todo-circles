@@ -1,3 +1,6 @@
+// Windows: no console window next to the app in release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod db;
 mod dnd;

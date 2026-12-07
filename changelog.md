@@ -2,6 +2,23 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 0.13.0 – 2026-12-07
+
+### Added
+- **Release packages for Windows, macOS and Linux**, built automatically by GitHub Actions when a
+  version tag (`v…`) is pushed: `Circle-ToDo-<version>.dmg` (macOS, Apple silicon),
+  `Circle-ToDo-<version>-windows-x64.zip` and `Circle-ToDo-<version>-linux-x64.tar.gz`. The
+  release notes are taken from this changelog.
+- MIT license.
+
+### Changed
+- `readme.md` and `changelog.md` are now in lower case.
+- On Windows the app starts without a console window.
+
+### Notes
+- Dragging files, links, e-mails and appointments in, dragging tasks out to Outlook and the
+  menu-bar icon work on macOS only; everything else works on all three systems.
+
 ## 0.12.0 – 2026-12-07
 
 ### Added
