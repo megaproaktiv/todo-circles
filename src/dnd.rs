@@ -68,6 +68,44 @@ fn set_hint(dir: std::path::PathBuf, text: String) {
     }
 }
 
+/// Writes an appointment as an .ics file into the app's folder in Downloads
+/// (sandboxed apps like Outlook may read it there) and returns its path.
+pub fn write_ics_file(title: &str, ics: &str) -> Result<std::path::PathBuf, String> {
+    let dir = drop_root().join("raus");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' })
+        .take(60)
+        .collect();
+    let file = dir.join(format!("{}.ics", if safe.trim().is_empty() { "Termin" } else { safe.trim() }));
+    std::fs::write(&file, ics).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Opens an .ics file in Outlook (or, without Outlook, in the calendar app the system uses).
+pub fn open_in_calendar(file: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let outlook = std::process::Command::new("open").args(["-b", "com.microsoft.Outlook"]).arg(file).status();
+        if matches!(outlook, Ok(s) if s.success()) {
+            log(&format!("Termin in Outlook geöffnet: {}", file.display()));
+            return Ok(());
+        }
+        let any = std::process::Command::new("open").arg(file).status().map_err(|e| e.to_string())?;
+        if any.success() {
+            log(&format!("Termin im Kalender geöffnet: {}", file.display()));
+            return Ok(());
+        }
+        Err("no calendar app".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        Err("only on macOS".into())
+    }
+}
+
 /// Short log of every drop (type names and steps only, never content).
 pub fn log(line: &str) {
     let Some(dir) = dirs::home_dir().map(|h| h.join("Library/Logs/Circle-ToDo")) else { return };
@@ -89,6 +127,12 @@ mod imp {
         true
     }
     pub fn inject(_ev: DropEvent) {}
+    pub fn drag_out(_title: &str, _ics: &str, _text: &str, _pos: (f32, f32)) -> Result<(), String> {
+        Err("only on macOS".into())
+    }
+    pub fn take_drag_out_end() -> Option<(usize, bool)> {
+        None
+    }
     pub fn take() -> Vec<DropEvent> {
         Vec::new()
     }
@@ -108,7 +152,7 @@ mod imp {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-    use objc2::{class, msg_send, sel};
+    use objc2::{class, define_class, msg_send, sel, MainThreadOnly};
     use objc2_foundation::{NSArray, NSCopying, NSError, NSPoint, NSRect, NSString, NSURL};
 
     static QUEUE: Mutex<Vec<DropEvent>> = Mutex::new(Vec::new());
@@ -317,9 +361,19 @@ mod imp {
         }
     }
 
+    /// A drag that started in this app (a task dragged out): our window doesn't take it.
+    unsafe fn from_us(info: &AnyObject) -> bool {
+        let src: Option<Retained<AnyObject>> = msg_send![info, draggingSource];
+        src.is_some()
+    }
+
     extern "C-unwind" fn dragging_entered(_this: *mut AnyObject, _cmd: Sel, info: *mut AnyObject) -> usize {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let info = info.as_ref()?;
+            if from_us(info) {
+                set_hover(None);
+                return None;
+            }
             let pb = pasteboard(info)?;
             let kind = classify(&type_names(&pb));
             set_hover(Some(Hover { pos: location(info), kind }));
@@ -350,6 +404,9 @@ mod imp {
     }
 
     unsafe fn perform(info: &AnyObject) -> bool {
+        if from_us(info) {
+            return false;
+        }
         let pos = location(info);
         let Some(pb) = pasteboard(info) else { return false };
         let types = type_names(&pb);
@@ -396,6 +453,146 @@ mod imp {
         }
         push(DropEvent { pos, items, pending: 0 });
         true
+    }
+
+    // ---------- dragging a task out of the app (e.g. into the Outlook calendar) ----------
+
+    /// How the last drag out ended (the drop operation; 0 = nobody took it), once.
+    static DRAG_OUT_END: Mutex<Option<(usize, bool)>> = Mutex::new(None);
+    /// The app window's frame on the screen when the drag started (x, y, width, height).
+    static WINDOW_FRAME: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
+
+    /// How the last drag out ended: the target's drop operation (0 = nobody took it) and
+    /// whether it was let go outside the app's window. Given once.
+    pub fn take_drag_out_end() -> Option<(usize, bool)> {
+        DRAG_OUT_END.lock().ok().and_then(|mut g| g.take())
+    }
+
+    define_class!(
+        #[unsafe(super(objc2::runtime::NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "CircleToDoDragSource"]
+        struct DragSource;
+
+        impl DragSource {
+            #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+            fn op_mask(&self, _session: *mut AnyObject, _context: isize) -> usize {
+                // Copy | Link | Generic: whatever the target likes.
+                // Every operation (copy, link, move, ...): whatever the target wants.
+                usize::MAX
+            }
+
+            #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+            fn ended(&self, _session: *mut AnyObject, point: NSPoint, operation: usize) {
+                let outside = WINDOW_FRAME
+                    .lock()
+                    .ok()
+                    .and_then(|f| *f)
+                    .map(|(x, y, w, h)| point.x < x || point.x > x + w || point.y < y || point.y > y + h)
+                    .unwrap_or(true);
+                log(&format!(
+                    "Herausziehen beendet, Ziel-Operation {operation}, {}",
+                    if outside { "außerhalb des Fensters" } else { "im Fenster" }
+                ));
+                if let Ok(mut g) = DRAG_OUT_END.lock() {
+                    *g = Some((operation, outside));
+                }
+                repaint();
+            }
+        }
+    );
+
+    thread_local! {
+        static SOURCE: RefCell<Option<Retained<DragSource>>> = const { RefCell::new(None) };
+    }
+
+    /// Starts a system drag of a task: an appointment as calendar data and as an .ics file,
+    /// plus the text. `pos` is the pointer in window points from the top left.
+    pub fn drag_out(title: &str, ics: &str, text: &str, pos: (f32, f32)) -> Result<(), String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { drag_out_inner(title, ics, text, pos) })) {
+            Ok(r) => r,
+            Err(_) => {
+                log("Fehler: Absturz beim Herausziehen abgefangen");
+                Err("internal error".into())
+            }
+        }
+    }
+
+    unsafe fn drag_out_inner(title: &str, ics: &str, text: &str, pos: (f32, f32)) -> Result<(), String> {
+        let mtm = objc2::MainThreadMarker::new().ok_or("not on the main thread")?;
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let mut window = None;
+        for w in app.windows().iter() {
+            let del: Option<Retained<AnyObject>> = msg_send![&*w, delegate];
+            if del.map(|d| d.class().name() == c"WinitWindowDelegate").unwrap_or(false) {
+                window = Some(w);
+                break;
+            }
+        }
+        let window = window.ok_or("no window")?;
+        let wf: NSRect = msg_send![&*window, frame];
+        if let Ok(mut g) = WINDOW_FRAME.lock() {
+            *g = Some((wf.origin.x, wf.origin.y, wf.size.width, wf.size.height));
+        }
+        let view: Option<Retained<AnyObject>> = msg_send![&*window, contentView];
+        let view = view.ok_or("no view")?;
+
+        let _ = text;
+        let file = write_ics_file(title, ics)?;
+        // Like a calendar file dragged from the Finder: the file's URL is the whole drag.
+        let path = NSString::from_str(&file.to_string_lossy());
+        let item: Retained<NSURL> = msg_send![class!(NSURL), fileURLWithPath: &*path];
+
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSDraggingItem), alloc];
+        let ditem: Retained<AnyObject> = msg_send![alloc, initWithPasteboardWriter: &*item];
+        let frame: NSRect = msg_send![&*view, frame];
+        let flipped: Bool = msg_send![&*view, isFlipped];
+        let (x, y) = (pos.0 as f64, pos.1 as f64);
+        let vy = if flipped.as_bool() { y } else { frame.size.height - y };
+        let img: Option<Retained<AnyObject>> = msg_send![&*app, applicationIconImage];
+        let rect = NSRect::new(NSPoint::new(x - 24.0, vy - 24.0), objc2_foundation::NSSize::new(48.0, 48.0));
+        let _: () = msg_send![&*ditem, setDraggingFrame: rect, contents: img.as_deref()];
+
+        // A mouse-drag event at the pointer, in window coordinates.
+        let wn: isize = msg_send![&*window, windowNumber];
+        let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+        let ts: f64 = msg_send![&*info, systemUptime];
+        let loc = NSPoint::new(x, frame.size.height - y);
+        let ev: Option<Retained<AnyObject>> = msg_send![
+            class!(NSEvent),
+            mouseEventWithType: 6usize,
+            location: loc,
+            modifierFlags: 0usize,
+            timestamp: ts,
+            windowNumber: wn,
+            context: None::<&AnyObject>,
+            eventNumber: 0isize,
+            clickCount: 1isize,
+            pressure: 1.0f32
+        ];
+        let ev = ev.ok_or("no event")?;
+
+        let source = SOURCE.with(|s| {
+            s.borrow_mut()
+                .get_or_insert_with(|| {
+                    let a = DragSource::alloc(mtm);
+                    msg_send![a, init]
+                })
+                .clone()
+        });
+        let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*ditem];
+        // Tests: everything is prepared, but no real drag grabs the mouse.
+        if std::env::var("CIRCLE_TODO_DRAGOUT_DRY").is_ok() {
+            log(&format!("Herausziehen vorbereitet (Probelauf): {}", file.display()));
+            return Ok(());
+        }
+        let session: Option<Retained<AnyObject>> =
+            msg_send![&*view, beginDraggingSessionWithItems: &*items, event: &*ev, source: &*source];
+        if session.is_none() {
+            return Err("no drag session".into());
+        }
+        log(&format!("Herausziehen gestartet: {}", file.display()));
+        Ok(())
     }
 
     fn new_drop_folder() -> PathBuf {
@@ -598,7 +795,7 @@ mod imp {
     }
 }
 
-pub use imp::{hover, inject, install, take};
+pub use imp::{drag_out, hover, inject, install, take, take_drag_out_end};
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

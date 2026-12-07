@@ -2,6 +2,18 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 0.12.0 – 2026-12-07
+
+### Added
+- **Drag a task into the calendar:** drag a circle out of the app window and let go over
+  Outlook: the task opens there as a new appointment with its title, abstract and details,
+  **15 minutes for size S, one hour for everything else**, starting at the next quarter hour.
+  Set the time in Outlook and save. (The new Outlook for Mac doesn't accept appointments dropped
+  from other apps, so the app opens the appointment in Outlook for you; a calendar that does
+  accept dropped .ics files gets it directly.) Dropped back on the app, nothing happens.
+- **Right-click › Add to the calendar:** the same without dragging.
+- The drop log (`~/Library/Logs/Circle-ToDo/ablegen.log`) also records drags out of the app.
+
 ## 0.11.0 – 2026-12-03
 
 ### Added
