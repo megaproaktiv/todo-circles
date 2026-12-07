@@ -109,6 +109,11 @@ enum Action {
     MakeSubtask(i64, Vec2),
     /// Make an existing task (first) a subtask of another one (second), after the fact.
     AttachSubtask(i64, i64),
+    /// A task was dragged out of the window: hand it to the system as an appointment
+    /// (e.g. for the Outlook calendar), at this pointer position.
+    DragOut(i64, Pos2),
+    /// Open a task as an appointment in Outlook (or the system's calendar app).
+    OpenInCalendar(i64),
     Undo,
     ExportJson,
     ExportDb,
@@ -187,6 +192,14 @@ pub struct App {
     /// Task under the mouse last frame: while one is, the circles hold still so its
     /// hover text can be read.
     hover_task: Option<i64>,
+    /// The window's zoom (window points per egui point).
+    zoom: f32,
+    /// Last pointer position while dragging a circle (where a drag out of the window starts).
+    last_drag_pos: Option<Pos2>,
+    /// How the last drag out of the window ended (the target's drop operation, 0 = none).
+    drag_out_result: Option<(usize, bool)>,
+    /// The task being dragged out of the window.
+    drag_out_task: Option<i64>,
     /// Saved e-mail shown read-only.
     mail_view: Option<crate::model::Resource>,
     /// Appointment shown read-only.
@@ -332,6 +345,10 @@ impl App {
             dnd_ready: false,
             drop_hover: None,
             mail_view: None,
+            last_drag_pos: None,
+            zoom: 1.0,
+            drag_out_result: None,
+            drag_out_task: None,
             hover_task: None,
             event_view: None,
             editor_rect: None,
@@ -596,6 +613,26 @@ impl App {
             return Err(i18n::t("Ist schon ihre Teilaufgabe.", "Already its subtask.").into());
         }
         Ok(main)
+    }
+
+    /// A task as an appointment: title, calendar data, plain text and length in minutes
+    /// (S: 15 minutes, everything else: one hour), starting at the next quarter hour.
+    fn appointment(t: &Task) -> (String, String, String, i64) {
+        let minutes = if t.size == 0 { 15 } else { 60 };
+        let start = (crate::model::now().timestamp() + 899) / 900 * 900;
+        let mut description = String::new();
+        for part in [&t.summary, &t.detail] {
+            if !part.trim().is_empty() {
+                if !description.is_empty() {
+                    description.push_str("\n\n");
+                }
+                description.push_str(part.trim());
+            }
+        }
+        let title = Self::short_title(t);
+        let ics = crate::ics::make_event(&format!("circle-todo-{}-{}@local", t.id, start), &title, &description, start, minutes);
+        let text = if description.is_empty() { title.clone() } else { format!("{title}\n\n{description}") };
+        (title, ics, text, minutes)
     }
 
     fn hit_test(&self, geo: &Geometry, p: Pos2, now: i64) -> Option<i64> {
@@ -965,6 +1002,41 @@ impl App {
             }
             Action::OpenResource(r) => self.open_resource(r, now_s),
             Action::RemoveResource(id, i) => self.remove_resource(id, i, now_s),
+            Action::OpenInCalendar(id) => {
+                let Some(t) = self.task(id).cloned() else { return };
+                let (title, ics, _, minutes) = Self::appointment(&t);
+                let r = crate::dnd::write_ics_file(&title, &ics).and_then(|f| crate::dnd::open_in_calendar(&f));
+                match r {
+                    Ok(()) => self.toast(
+                        tf!(
+                            "„{}“ ({} Min) in Outlook geöffnet – dort Zeit anpassen und speichern",
+                            "“{}” ({} min) opened in Outlook – adjust the time there and save",
+                            title,
+                            minutes
+                        ),
+                        now_s,
+                    ),
+                    Err(e) => self.toast(tf!("Kalender ließ sich nicht öffnen: {e}", "Couldn't open the calendar: {e}"), now_s),
+                }
+            }
+            Action::DragOut(id, at) => {
+                let Some(t) = self.task(id).cloned() else { return };
+                let (title, ics, text, minutes) = Self::appointment(&t);
+                let zoom = self.zoom;
+                self.drag_out_task = Some(id);
+                match crate::dnd::drag_out(&title, &ics, &text, (at.x * zoom, at.y * zoom)) {
+                    Ok(()) => self.toast(
+                        tf!(
+                            "„{}“ als Termin ({} Min) – in den Kalender ziehen",
+                            "“{}” as an appointment ({} min) – drop it into the calendar",
+                            title,
+                            minutes
+                        ),
+                        now_s,
+                    ),
+                    Err(e) => self.toast(tf!("Herausziehen ging nicht: {e}", "Dragging out failed: {e}"), now_s),
+                }
+            }
             Action::AttachSubtask(child, onto) => {
                 let main = match self.subtask_target(child, onto) {
                     Ok(m) => m,
@@ -1695,6 +1767,27 @@ impl App {
                 }
             }
         }
+        // Dragged past the window's edge: it becomes a system drag (e.g. into a calendar).
+        if let Some(id) = self.drag {
+            let (latest, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+            if let Some(p) = latest {
+                self.last_drag_pos = Some(p);
+            }
+            let screen = ui.ctx().screen_rect().shrink(3.0);
+            let outside = match latest {
+                Some(p) => !screen.contains(p),
+                None => down,
+            };
+            if outside && cfg!(target_os = "macos") {
+                let back = self.drag_from;
+                if let Some(b) = self.bodies.get_mut(&id) {
+                    b.pos = back;
+                }
+                self.drag = None;
+                let at = self.last_drag_pos.unwrap_or(screen.center());
+                actions.push(Action::DragOut(id, at));
+            }
+        }
         if let (Some(id), Some(p)) = (self.drag, ui.input(|i| i.pointer.interact_pos())) {
             if resp.dragged() {
                 if let Some(b) = self.bodies.get_mut(&id) {
@@ -2037,6 +2130,22 @@ impl App {
                 }
                 if ui.button(i18n::t("Erledigt ✔", "Done ✔")).clicked() {
                     actions.push(Action::Complete(t.id));
+                    ui.close();
+                }
+                #[cfg(target_os = "macos")]
+                if ui
+                    .button(tf!(
+                        "In den Kalender eintragen ({} Min)",
+                        "Add to the calendar ({} min)",
+                        if t.size == 0 { 15 } else { 60 }
+                    ))
+                    .on_hover_text(i18n::t(
+                        "Öffnet den Termin in Outlook – dort Zeit anpassen und speichern",
+                        "Opens the appointment in Outlook – adjust the time there and save",
+                    ))
+                    .clicked()
+                {
+                    actions.push(Action::OpenInCalendar(t.id));
                     ui.close();
                 }
                 if t.link.is_some() && show_main {
@@ -2853,6 +2962,19 @@ impl App {
 impl eframe::App for App {
     /// Picture checks can click: CIRCLE_TODO_SHOT_CLICKS="40:1043,636;60:500,400" (frame:x,y).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A drag out of the window ended outside: the mouse button came up there.
+        if let Some(op) = crate::dnd::take_drag_out_end() {
+            if let Some(p) = self.last_drag_pos {
+                raw.events.push(egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+            }
+            raw.events.push(egui::Event::PointerGone);
+            self.drag_out_result = Some(op);
+        }
         if self.screenshot.is_none() {
             return;
         }
@@ -2992,6 +3114,28 @@ impl eframe::App for App {
             }
         }
 
+        self.zoom = ctx.zoom_factor();
+        if let Some((op, outside)) = self.drag_out_result.take() {
+            let task = self.drag_out_task.take();
+            if op != 0 {
+                self.toast(i18n::t("Termin übergeben.", "Appointment handed over."), now_s);
+            } else if let (true, Some(id)) = (outside, task) {
+                // Outlook doesn't take dropped appointments: open it there instead.
+                crate::dnd::log("Nicht angenommen – Termin wird in Outlook geöffnet");
+                self.apply(Action::OpenInCalendar(id), now_s);
+            }
+        }
+        // Picture checks of dragging out: CIRCLE_TODO_SHOT_DRAGOUT=<frame> (needs CIRCLE_TODO_DND_TEST=1).
+        if self.screenshot.is_some() && std::env::var("CIRCLE_TODO_DND_TEST").is_ok() {
+            if let Some(f) = std::env::var("CIRCLE_TODO_SHOT_DRAGOUT").ok().and_then(|v| v.parse::<u64>().ok()) {
+                if f == self.frame {
+                    if let Some(id) = self.tasks.iter().find(|t| !t.done).map(|t| t.id) {
+                        let c = self.last_geo.0;
+                        self.apply(Action::DragOut(id, c), now_s);
+                    }
+                }
+            }
+        }
         self.poll_drops(ctx, now_s);
         self.top_bar(ctx, &mut actions);
         self.bottom_bar(ctx, now_s);

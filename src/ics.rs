@@ -286,9 +286,62 @@ pub fn parse(text: &str, hint: Option<&str>, today: NaiveDate) -> Option<EventCo
     })
 }
 
+fn escape_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+}
+
+/// Lines longer than 73 characters continue on the next line, starting with a space.
+fn fold(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= 73 {
+        return line.to_string();
+    }
+    chars.chunks(72).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("\r\n ")
+}
+
+fn utc_stamp(ts: i64) -> String {
+    Utc.timestamp_opt(ts, 0).single().map(|d| d.format("%Y%m%dT%H%M%SZ").to_string()).unwrap_or_default()
+}
+
+/// An appointment as calendar data (.ics): start time and length in minutes.
+pub fn make_event(uid: &str, title: &str, description: &str, start: i64, minutes: i64) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Circle-ToDo//DE".to_string(),
+        "METHOD:PUBLISH".to_string(),
+        "BEGIN:VEVENT".to_string(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{}", utc_stamp(now)),
+        format!("DTSTART:{}", utc_stamp(start)),
+        format!("DTEND:{}", utc_stamp(start + minutes * 60)),
+        format!("SUMMARY:{}", escape_text(title)),
+    ];
+    if !description.trim().is_empty() {
+        lines.push(format!("DESCRIPTION:{}", escape_text(description.trim())));
+    }
+    lines.push("END:VEVENT".into());
+    lines.push("END:VCALENDAR".into());
+    lines.iter().map(|l| fold(l)).collect::<Vec<_>>().join("\r\n") + "\r\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_event_reads_back() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 7, 9, 15, 0).unwrap().timestamp();
+        let desc = "Zeile 1, mit Komma; und Semikolon\nZeile 2 ".repeat(3);
+        let text = make_event("circle-todo-1@local", "Angebot, schicken", &desc, start, 15);
+        assert!(text.lines().all(|l| l.trim_end_matches('\r').chars().count() <= 75));
+        let e = parse(&text, None, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()).unwrap();
+        assert_eq!(e.title, "Angebot, schicken");
+        assert_eq!(e.start, start);
+        assert_eq!(e.end.unwrap() - e.start, 15 * 60);
+        assert_eq!(e.description, desc.trim());
+    }
 
     const SAMPLE: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nRRULE:FREQ=WEEKLY;UNTIL=20271021T120500Z;INTERVAL=1;BYDAY=MO,TU,WE,TH;WKST=SU\r\nSUMMARY:Projekt\r\n  Weekly\r\nDTSTART:20261118T130500Z\r\nDTEND:20261118T135500Z\r\nLOCATION:Raum 1\\, Haus B\r\nORGANIZER;CN=\"Muster, Erika\":mailto:erika@example.com\r\nATTENDEE;ROLE=REQ-PARTICIPANT;CN=Max Beispiel:mailto:max@example.com\r\nATTENDEE:mailto:anna@example.com\r\nDESCRIPTION:Zeile 1\\nZeile 2\r\nBEGIN:VALARM\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nRECURRENCE-ID:20261203T130500Z\r\nSUMMARY:Projekt Weekly\r\nDTSTART:20261203T140000Z\r\nDTEND:20261203T143000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 

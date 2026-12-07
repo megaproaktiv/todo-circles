@@ -11,7 +11,7 @@ task dragged into the week, and a task being finished.
 
 ![Circle-ToDo in the afternoon](docs/img/03-afternoon.png)
 
-**Version 0.11.0** · what changed in each release: [CHANGELOG.md](CHANGELOG.md)
+**Version 0.12.0** · what changed in each release: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -151,7 +151,14 @@ Open links from the **right-click menu** (up to five are listed right there, mor
 submenu) or in the task window's **Links** row; the × removes
 one (Ctrl+Z brings it back). A small chain on the circle shows that it has links.
 
-### 12. Subtasks
+### 12. Into the calendar
+
+**Drag a circle out of the app window and let go over Outlook**: the task opens in Outlook as a
+new appointment with its title and details, **15 minutes for size S, one hour for everything
+else**, starting at the next quarter hour. Set the time there and save. **Right-click › Add to the
+calendar** does the same without dragging.
+
+### 13. Subtasks
 
 Today's ring has a dashed **Subtask** circle at the bottom. **Drop a weekly, monthly or anytime
 task on it**: the task stays where it is and a **subtask** for today appears. (Dropped on the
