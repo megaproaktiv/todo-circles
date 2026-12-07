@@ -391,11 +391,8 @@ impl App {
                 None => return,
             },
         };
-        // A subtask's links belong to its main task.
-        let id = match self.tasks.iter().find(|t| t.id == id).and_then(|t| t.parent) {
-            Some(pid) if self.tasks.iter().any(|t| t.id == pid) => pid,
-            _ => id,
-        };
+        // A subtask's links belong to the top main task above it.
+        let id = self.root_of(id);
         let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return };
         if task.resources.iter().any(|r| same(r, &res)) {
             self.toast(i18n::t("Schon verknüpft.", "Already linked."), now_s);

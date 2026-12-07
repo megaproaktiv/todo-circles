@@ -2,6 +2,17 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 0.14.0 – 2026-12-07
+
+### Changed
+- **Subtasks can have subtasks:** for example a project *Konrad* (anytime) › *Architecture* (weekly)
+  › today's concrete step. Drop a subtask into the subtask circle or onto another task like any
+  other task. Only loops are refused (a task can't go below one of its own subtasks).
+- A subtask's window shows every main task above it (*Konrad › Architecture*, each clickable),
+  the links of the top main task and, if it has some, its own subtasks.
+- Links always live on the top main task; links dropped on any subtask go there. The colour tag
+  of the top main task carries down through all levels.
+
 ## 0.13.0 – 2026-12-07
 
 ### Added

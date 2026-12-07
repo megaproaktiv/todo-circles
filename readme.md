@@ -11,7 +11,7 @@ task dragged into the week, and a task being finished.
 
 ![Circle-ToDo in the afternoon](docs/img/03-afternoon.png)
 
-**Version 0.13.0** · what changed in each release: [changelog.md](changelog.md)
+**Version 0.14.0** · what changed in each release: [changelog.md](changelog.md)
 
 **Download:** the latest packages are on the repository's *Releases* page: a `.dmg` for macOS
 (Apple silicon), a `.zip` for Windows and a `.tar.gz` for Linux. Dragging files, links, e-mails and
@@ -172,6 +172,9 @@ own due time and description.
 
 * **Later:** drag any task directly **onto another task's circle** and it becomes that task's
   subtask (it stays in its own ring; its links move to the main task).
+* **Several levels:** a subtask can have subtasks too, e.g. project *Konrad* (anytime) ›
+  *Architecture* (weekly) › today's step. The window shows the whole chain (click a part to open
+  it), the top main task's links and its own subtasks.
 * The subtask's window shows its **main task** (click to open it) and the main task's links.
 * The main task lists its open subtasks with its links: click to open, **✔** marks it done,
   **×** deletes it (Ctrl+Z brings it back). Done subtasks are in the history.

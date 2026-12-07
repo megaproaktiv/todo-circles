@@ -598,14 +598,12 @@ impl App {
     /// The main task a dragged task would become a subtask of when dropped on `target`
     /// (a subtask's own main task), or why it can't.
     fn subtask_target(&self, dragged: i64, target: i64) -> Result<i64, String> {
-        let main = self.task(target).and_then(|t| t.parent).filter(|p| self.task(*p).is_some()).unwrap_or(target);
-        if main == dragged {
-            return Err(i18n::t("Das ist ihre eigene Teilaufgabe.", "That is its own subtask.").into());
-        }
-        if self.tasks.iter().any(|t| t.parent == Some(dragged)) {
+        // Subtasks can have subtasks too (project › weekly part › today's step).
+        let main = target;
+        if self.is_above(dragged, main) {
             return Err(i18n::t(
-                "Sie hat selbst Teilaufgaben – nur eine Ebene ist möglich.",
-                "It has subtasks of its own – only one level is possible.",
+                "Sie liegt selbst darüber – das gäbe einen Kreis.",
+                "It is above that task itself – that would make a loop.",
             )
             .into());
         }
@@ -613,6 +611,62 @@ impl App {
             return Err(i18n::t("Ist schon ihre Teilaufgabe.", "Already its subtask.").into());
         }
         Ok(main)
+    }
+
+    /// The top main task above `id` (`id` itself when it has no main task).
+    fn root_of(&self, id: i64) -> i64 {
+        let mut cur = id;
+        for _ in 0..64 {
+            match self.task(cur).and_then(|t| t.parent).filter(|p| self.task(*p).is_some()) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    /// The main tasks above `id`, the top one first (without `id`).
+    fn chain_above(&self, id: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        for _ in 0..64 {
+            match self.task(cur).and_then(|t| t.parent).filter(|p| self.task(*p).is_some()) {
+                Some(p) if !out.contains(&p) => {
+                    out.push(p);
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Whether `a` is `b` or one of the main tasks above `b`.
+    fn is_above(&self, a: i64, b: i64) -> bool {
+        b == a || self.chain_above(b).contains(&a)
+    }
+
+    /// Gives every subtask below `id` (any depth) the colour tag `mark`.
+    fn propagate_mark(&mut self, id: i64, mark: Option<[u8; 3]>) {
+        let mut todo = vec![id];
+        let mut seen = Vec::new();
+        while let Some(cur) = todo.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            let kids: Vec<i64> = self.tasks.iter().filter(|t| t.parent == Some(cur)).map(|t| t.id).collect();
+            for k in kids {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == k) {
+                    if t.mark != mark {
+                        t.mark = mark;
+                        self.db.update(t);
+                    }
+                }
+                todo.push(k);
+            }
+        }
     }
 
     /// A task as an appointment: title, calendar data, plain text and length in minutes
@@ -785,10 +839,7 @@ impl App {
                     if let Some(slot) = self.tasks.iter_mut().find(|x| x.id == id) {
                         *slot = t;
                     }
-                    for sub in self.tasks.iter_mut().filter(|x| x.parent == Some(id) && x.mark != mark) {
-                        sub.mark = mark;
-                        self.db.update(sub);
-                    }
+                    self.propagate_mark(id, mark);
                     if moved {
                         let pref = self.bodies.get(&id).map(|b| b.pos);
                         self.place_in_zone(id, scope, pref);
@@ -1052,9 +1103,10 @@ impl App {
                     Self::short_title(&c),
                     Self::short_title(&m)
                 ));
-                // Subtasks have no links of their own: they move to the main task.
+                // Subtasks have no links of their own: they move to the top main task.
+                let top = self.root_of(main);
                 let mut moved = 0;
-                if let Some(mt) = self.tasks.iter_mut().find(|t| t.id == main) {
+                if let Some(mt) = self.tasks.iter_mut().find(|t| t.id == top) {
                     for r in &c.resources {
                         if !mt.resources.iter().any(|x| links::same(x, r)) {
                             mt.resources.push(r.clone());
@@ -1069,6 +1121,7 @@ impl App {
                     ct.resources.clear();
                     self.db.update(ct);
                 }
+                self.propagate_mark(child, m.mark);
                 self.sync_editor_resources();
                 if let Some(ed) = self.editor.as_mut().filter(|e| e.task.id == child && !e.is_new) {
                     ed.task.parent = Some(main);
@@ -1724,7 +1777,7 @@ impl App {
             let (c, r) = crate::model::sub_slot();
             let centre = geo.to_screen(c);
             let rad = r * geo.radius;
-            let can_drop = self.drag.and_then(|id| self.task(id)).map(|t| t.scope != Scope::Daily && t.parent.is_none()).unwrap_or(false);
+            let can_drop = self.drag.and_then(|id| self.task(id)).map(|t| t.scope != Scope::Daily).unwrap_or(false);
             let over = can_drop && pointer_for_slots(ui, &geo, true).map(crate::model::at_sub_slot).unwrap_or(false);
             painter.circle_filled(centre, rad, if over { Color32::from_white_alpha(28) } else { Color32::from_black_alpha(45) });
             let n = 40;
@@ -1802,7 +1855,7 @@ impl App {
                     if crate::model::at_sub_slot(b.pos) {
                         // Subtask circle: a weekly, monthly or anytime task stays where it is and
                         // gets a subtask for today. Anything else just goes back.
-                        let can_sub = t.scope != Scope::Daily && t.parent.is_none();
+                        let can_sub = t.scope != Scope::Daily;
                         let back = self.drag_from;
                         if let Some(b) = self.bodies.get_mut(&id) {
                             b.pos = back;
@@ -2099,23 +2152,25 @@ impl App {
         // Links of the menu: a main task's links and open subtasks; for a subtask its main
         // task and the main task's links.
         let menu_links: Vec<MenuLink> = match &target {
-            Some(t) => match t.parent.and_then(|pid| self.task(pid)) {
-                Some(p) => std::iter::once(MenuLink::Task(p.id, tf!("Haupttask · {}", "Main task · {}", ellipsize(&Self::short_title(p), 40))))
-                    .chain(p.resources.iter().cloned().map(MenuLink::Res))
-                    .collect(),
-                None => t
-                    .resources
-                    .iter()
-                    .cloned()
-                    .map(MenuLink::Res)
-                    .chain(
-                        self.tasks
-                            .iter()
-                            .filter(|x| x.parent == Some(t.id) && !x.done)
-                            .map(|x| MenuLink::Task(x.id, format!("Sub · {}", ellipsize(&Self::short_title(x), 44)))),
-                    )
-                    .collect(),
-            },
+            Some(t) => {
+                let mut v: Vec<MenuLink> = Vec::new();
+                match t.parent.and_then(|pid| self.task(pid)) {
+                    Some(p) => {
+                        v.push(MenuLink::Task(p.id, tf!("Haupttask · {}", "Main task · {}", ellipsize(&Self::short_title(p), 40))));
+                        if let Some(top) = self.task(self.root_of(t.id)) {
+                            v.extend(top.resources.iter().cloned().map(MenuLink::Res));
+                        }
+                    }
+                    None => v.extend(t.resources.iter().cloned().map(MenuLink::Res)),
+                }
+                v.extend(
+                    self.tasks
+                        .iter()
+                        .filter(|x| x.parent == Some(t.id) && !x.done)
+                        .map(|x| MenuLink::Task(x.id, format!("Sub · {}", ellipsize(&Self::short_title(x), 44)))),
+                );
+                v
+            }
             None => Vec::new(),
         };
         let ctx_pos = self.ctx_pos;
@@ -2243,7 +2298,18 @@ impl App {
         // Main task (for a subtask) and open subtasks (for a main task) of the task shown.
         let rel = match self.editor.as_ref() {
             Some(ed) => EditorRel {
-                parent: ed.task.parent.map(|pid| (pid, self.task(pid).map(|p| (Self::short_title(p), p.resources.clone())))),
+                parent: ed.task.parent.map(|pid| {
+                    let info = self.task(pid).map(|_| {
+                        let top = self.root_of(pid);
+                        let chain: Vec<(i64, String)> = self
+                            .chain_above(ed.task.id)
+                            .into_iter()
+                            .filter_map(|id| self.task(id).map(|t| (id, Self::short_title(t))))
+                            .collect();
+                        (chain, top, self.task(top).map(|t| t.resources.clone()).unwrap_or_default())
+                    });
+                    (pid, info)
+                }),
                 subs: if ed.is_new {
                     Vec::new()
                 } else {
@@ -3395,8 +3461,10 @@ fn editor_extras(ui: &mut egui::Ui, t: &mut Task, is_new: bool, settings: &Setti
 
 /// What the task window shows besides the task itself.
 struct EditorRel {
-    /// For a subtask: its main task's id, title and links (None when it was deleted).
-    parent: Option<(i64, Option<(String, Vec<crate::model::Resource>)>)>,
+    /// For a subtask: its main task's id, and (None when it was deleted) the main tasks above
+    /// it, top first, with the top one's id and links.
+    #[allow(clippy::type_complexity)]
+    parent: Option<(i64, Option<(Vec<(i64, String)>, i64, Vec<crate::model::Resource>)>)>,
     /// For a main task: its open subtasks.
     subs: Vec<links::SubRow>,
     subs_done: usize,
@@ -3405,24 +3473,31 @@ struct EditorRel {
 /// The links column. A main task: its links and open subtasks. A subtask: its main task
 /// and the main task's links (they belong to the main task).
 fn editor_links(ui: &mut egui::Ui, t: &Task, rel: &EditorRel, actions: &mut Vec<Action>, rects: &mut Vec<(&'static str, Rect)>) {
-    if let Some((pid, info)) = &rel.parent {
+    if let Some((_, info)) = &rel.parent {
         section_label(ui, i18n::t("Haupttask", "Main task"));
         match info {
-            Some((title, res)) => {
-                ui.horizontal(|ui| {
+            Some((chain, top, res)) => {
+                // Every main task above, top first: project › weekly part › ...
+                ui.horizontal_wrapped(|ui| {
                     links::paint_chain(ui.painter(), ui.cursor().min + egui::vec2(8.0, 10.0), 3.4, Color32::from_rgb(140, 190, 255));
                     ui.add_space(18.0);
-                    if ui.link(RichText::new(title).strong()).on_hover_text(i18n::t("Haupttask öffnen", "Open the main task")).clicked() {
-                        actions.push(Action::SaveEditor);
-                        actions.push(Action::Open(*pid));
+                    for (i, (id, title)) in chain.iter().enumerate() {
+                        if i > 0 {
+                            ui.label(RichText::new("›").weak());
+                        }
+                        let text = if i + 1 == chain.len() { RichText::new(title).strong() } else { RichText::new(title) };
+                        if ui.link(text).on_hover_text(i18n::t("Öffnen", "Open")).clicked() {
+                            actions.push(Action::SaveEditor);
+                            actions.push(Action::Open(*id));
+                        }
                     }
                 });
                 section_label(ui, &tf!("Links vom Haupttask ({})", "Links of the main task ({})", res.len()));
-                links::links_section(ui, res, *pid, true, &[], actions, rects);
+                links::links_section(ui, res, *top, true, &[], actions, rects);
                 ui.label(
                     RichText::new(i18n::t(
-                        "Hierher gezogene Links landen beim Haupttask.",
-                        "Links dropped here go to the main task.",
+                        "Hierher gezogene Links landen beim obersten Haupttask.",
+                        "Links dropped here go to the top main task.",
                     ))
                     .small()
                     .weak(),
@@ -3432,10 +3507,15 @@ fn editor_links(ui: &mut egui::Ui, t: &Task, rel: &EditorRel, actions: &mut Vec<
                 ui.label(RichText::new(i18n::t("(Haupttask gelöscht)", "(main task deleted)")).weak().italics());
             }
         }
-        return;
+        // A subtask can have subtasks of its own.
+        if !rel.subs.is_empty() || rel.subs_done > 0 {
+            section_label(ui, &tf!("Teilaufgaben ({})", "Subtasks ({})", rel.subs.len()));
+            links::links_section(ui, &[], t.id, true, &rel.subs, actions, rects);
+        }
+    } else {
+        section_label(ui, &tf!("Links ({})", "Links ({})", t.resources.len() + rel.subs.len()));
+        links::links_section(ui, &t.resources, t.id, false, &rel.subs, actions, rects);
     }
-    section_label(ui, &tf!("Links ({})", "Links ({})", t.resources.len() + rel.subs.len()));
-    links::links_section(ui, &t.resources, t.id, false, &rel.subs, actions, rects);
     if rel.subs_done > 0 {
         ui.label(
             RichText::new(tf!(
