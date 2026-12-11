@@ -93,7 +93,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Circle-ToDo")
+            .with_tooltip(concat!("Circle-ToDo ", env!("CARGO_PKG_VERSION")))
             .with_icon(make_icon(fracs)?)
             .with_icon_as_template(true)
             .build()

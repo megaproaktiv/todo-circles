@@ -1,5 +1,7 @@
 //! Burn-down chart: for each day / week / month / year a stacked bar with
 //! how many tasks were done, still open and overdue at the end of that period.
+//! Done tasks count from the start of the month (yearly view: of the year): with a new
+//! month the done part starts again at zero and only open and overdue tasks carry over.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -69,7 +71,19 @@ impl Bar {
     }
 }
 
+/// Since when finished tasks count for a bar ending at `end`: the start of that month
+/// (yearly bars: of that year).
+fn reset_ts(end: i64, p: Period) -> i64 {
+    let last = Local.timestamp_opt(end - 1, 0).single().map(|d| d.date_naive()).unwrap_or_default();
+    let start = match p {
+        Period::Year => NaiveDate::from_ymd_opt(last.year(), 1, 1).unwrap(),
+        _ => last.with_day(1).unwrap(),
+    };
+    midnight_ts(start)
+}
+
 /// Counts at the end of each of the last `n` periods (the current one ends now).
+/// Done = finished since the start of the bar's month (year for yearly bars).
 pub fn bars(tasks: &[Task], p: Period, n: usize, now: chrono::DateTime<Local>) -> Vec<Bar> {
     let now_ts = now.timestamp();
     let mut starts = vec![period_start(now.date_naive(), p)];
@@ -82,11 +96,15 @@ pub fn bars(tasks: &[Task], p: Period, n: usize, now: chrono::DateTime<Local>) -
         .into_iter()
         .map(|s| {
             let end = midnight_ts(next_start(s, p)).min(now_ts);
+            let reset = reset_ts(end, p);
             let mut b = Bar { start: Some(s), ..Bar::default() };
             for t in tasks.iter().filter(|t| t.created <= end) {
                 let done_at = if t.done { Some(t.done_at.unwrap_or(t.created)) } else { None };
-                if done_at.map(|d| d <= end).unwrap_or(false) {
-                    b.done += 1;
+                if let Some(d) = done_at.filter(|d| *d <= end) {
+                    // Finished before this month: no longer shown.
+                    if d >= reset {
+                        b.done += 1;
+                    }
                 } else if t.scope != Scope::Someday && t.due.map(|d| d <= end).unwrap_or(false) {
                     b.overdue += 1;
                 } else {
@@ -142,6 +160,12 @@ pub fn draw(ui: &mut egui::Ui, tasks: &[Task], p: Period, bg: Color32) {
 
     let title = tf!("Burn-down ({})", "{} burn-down", period_label(p));
     painter.text(Pos2::new(rect.center().x, rect.top() + 18.0), Align2::CENTER_CENTER, title, mono(14.0), TEXT);
+    let sub = if p == Period::Year {
+        i18n::t("Erledigte zählen ab Jahresanfang", "Done counts from the start of the year")
+    } else {
+        i18n::t("Erledigte zählen ab Monatsanfang", "Done counts from the start of the month")
+    };
+    painter.text(Pos2::new(rect.center().x, rect.top() + 34.0), Align2::CENTER_CENTER, sub, mono(11.0), AXIS);
 
     // Plot area (room for axis labels on the left/bottom and the legend on the right).
     let plot = Rect::from_min_max(
@@ -252,9 +276,56 @@ pub fn draw(ui: &mut egui::Ui, tasks: &[Task], p: Period, bg: Color32) {
     if let Some((b, name)) = hovered {
         resp.on_hover_ui_at_pointer(|ui| {
             ui.label(egui::RichText::new(name).strong());
-            ui.label(tf!("Erledigt: {}", "Done: {}", b.done));
+            ui.label(tf!("Erledigt (seit Monatsanfang): {}", "Done (since start of month): {}", b.done));
             ui.label(tf!("Offen: {}", "Open: {}", b.open));
             ui.label(tf!("Überfällig: {}", "Overdue: {}", b.overdue));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(y: i32, m: u32, d: u32, h: u32) -> i64 {
+        Local.from_local_datetime(&NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap()).earliest().unwrap().timestamp()
+    }
+
+    fn task(created: i64, done_at: Option<i64>, due: Option<i64>) -> Task {
+        let mut t = Task::new(Scope::Weekly);
+        t.created = created;
+        t.scope_since = created;
+        t.done = done_at.is_some();
+        t.done_at = done_at;
+        t.due = due;
+        t
+    }
+
+    #[test]
+    fn done_resets_every_month() {
+        let now = Local.timestamp_opt(ts(2026, 12, 11, 12), 0).single().unwrap();
+        let tasks = vec![
+            task(ts(2026, 10, 2, 9), Some(ts(2026, 10, 20, 9)), None), // done in October
+            task(ts(2026, 11, 3, 9), Some(ts(2026, 11, 25, 9)), None), // done in November
+            task(ts(2026, 11, 4, 9), Some(ts(2026, 12, 2, 9)), None),  // done in December
+            task(ts(2026, 11, 5, 9), None, Some(ts(2026, 11, 20, 18))), // overdue since November
+            task(ts(2026, 12, 1, 9), None, None),                     // open
+        ];
+        let m = bars(&tasks, Period::Month, 3, now);
+        // October: 1 done; open: the two created later are not there yet.
+        assert_eq!((m[0].done, m[0].open, m[0].overdue), (1, 0, 0));
+        // November: October's done task is gone; 1 done, 1 open (done in Dec), 1 overdue.
+        assert_eq!((m[1].done, m[1].open, m[1].overdue), (1, 1, 1));
+        // December: starts again from zero: only December's done task.
+        assert_eq!((m[2].done, m[2].open, m[2].overdue), (1, 1, 1));
+        // Daily bars: 30 Nov counts November's done; 1 Dec starts at zero.
+        let d = bars(&tasks, Period::Day, 12, now);
+        let nov30 = d.iter().find(|b| b.start == NaiveDate::from_ymd_opt(2026, 11, 30)).unwrap();
+        let dec1 = d.iter().find(|b| b.start == NaiveDate::from_ymd_opt(2026, 12, 1)).unwrap();
+        assert_eq!(nov30.done, 1);
+        assert_eq!(dec1.done, 0);
+        // Yearly: everything finished this year.
+        let y = bars(&tasks, Period::Year, 1, now);
+        assert_eq!(y[0].done, 3);
     }
 }

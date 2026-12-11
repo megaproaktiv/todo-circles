@@ -101,6 +101,8 @@ moving, editing and importing. The *Undo* button at the top right does the same.
 
 Choose **View › Burn-down** to swap the rings for a bar chart. Each bar shows, at the end of
 that period, how many tasks were **done** (green), still **open** (yellow) and **overdue** (red).
+Done tasks count from the start of the month (yearly bars: of the year), so the green part
+starts again at zero every month.
 On the right of the top bar pick the bar size: **Daily**, **Weekly**, **Monthly** or **Yearly**.
 Hover over a bar for its numbers; **View › Circles** brings the rings back.
 

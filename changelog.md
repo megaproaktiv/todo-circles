@@ -2,6 +2,15 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 0.15.1 – 2026-12-11
+
+### Changed
+- **Burn-down starts again every month:** finished tasks count from the start of the month
+  (yearly bars: of the year). On the 1st the green part is back at zero; tasks finished in
+  earlier months are no longer shown, only open and overdue tasks carry over. A line under
+  the chart title says so.
+- The window title (and the menu-bar icon's tooltip) shows the version, e.g. *Circle-ToDo 0.15.1*.
+
 ## 0.15.0 – 2026-12-11
 
 ### Added

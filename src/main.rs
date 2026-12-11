@@ -39,7 +39,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Circle-ToDo")
+        .with_title(concat!("Circle-ToDo ", env!("CARGO_PKG_VERSION")))
         .with_inner_size([1180.0, 860.0])
         .with_min_inner_size([640.0, 520.0])
         .with_icon(std::sync::Arc::new(app::window_icon(app::progress_fracs(
