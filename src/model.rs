@@ -170,6 +170,12 @@ pub struct Task {
     /// For a subtask: its main task. Subtasks show the main task's links and colour tag.
     #[serde(default)]
     pub parent: Option<i64>,
+    /// Note written when the task is finished (required before "Erledigt").
+    #[serde(default)]
+    pub done_note: String,
+    /// E-mails dropped onto the completion note (kept as copies, like links).
+    #[serde(default)]
+    pub done_mails: Vec<Resource>,
 }
 
 /// What a dragged-in link points to.
@@ -253,6 +259,8 @@ impl Task {
             link: None,
             resources: Vec::new(),
             parent: None,
+            done_note: String::new(),
+            done_mails: Vec::new(),
         }
     }
 }

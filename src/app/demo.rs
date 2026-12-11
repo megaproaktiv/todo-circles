@@ -270,6 +270,11 @@ impl Recorder {
             }
             Act::Complete(title) => {
                 if let Some(id) = Self::task_id(app, title) {
+                    if let Some(t) = app.tasks.iter_mut().find(|t| t.id == id) {
+                        if t.done_note.trim().is_empty() {
+                            t.done_note = crate::i18n::t("Erledigt.", "Done.").into();
+                        }
+                    }
                     app.apply(Action::Complete(id), now_s);
                 }
             }

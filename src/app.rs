@@ -68,6 +68,8 @@ struct Editor {
     is_new: bool,
     pos: Vec2,
     focus_title: bool,
+    /// Put the keyboard into the completion note (opened via "Erledigt" without a note).
+    focus_note: bool,
     screen_pos: Pos2,
 }
 
@@ -89,7 +91,11 @@ enum Action {
     SaveEditor,
     CancelEditor,
     Delete(i64),
+    /// Mark as done. Needs a completion note: without one the task window opens
+    /// with the cursor in the note field instead.
     Complete(i64),
+    /// "Erledigt" in the task window: keeps the window's changes and the note, one undo step.
+    CompleteEditor,
     Restore(i64),
     Purge(i64),
     SetScope(i64, Scope),
@@ -105,6 +111,8 @@ enum Action {
     OpenResource(crate::model::Resource),
     /// Remove a task's link by its position (undoable).
     RemoveResource(i64, usize),
+    /// Remove an e-mail from a task's completion by its position (undoable).
+    RemoveDoneMail(i64, usize),
     /// Make a subtask of a weekly/monthly task in today's ring, at this position.
     MakeSubtask(i64, Vec2),
     /// Make an existing task (first) a subtask of another one (second), after the fact.
@@ -206,6 +214,8 @@ pub struct App {
     event_view: Option<crate::model::Resource>,
     /// Where the task window was drawn last frame (drops onto it go to its task).
     editor_rect: Option<Rect>,
+    /// The completion-note area of the open task window (e-mails dropped here belong to the completion).
+    done_note_rect: Option<Rect>,
 }
 
 impl App {
@@ -352,6 +362,7 @@ impl App {
             hover_task: None,
             event_view: None,
             editor_rect: None,
+            done_note_rect: None,
             mark_filter: if screenshot_mode && std::env::var("CIRCLE_TODO_SHOT_FILTER").is_ok() {
                 vec![MARK_COLORS[1], MARK_COLORS[3]]
             } else {
@@ -786,6 +797,7 @@ impl App {
                         is_new: false,
                         pos,
                         focus_title: false,
+                        focus_note: false,
                         screen_pos: Pos2::ZERO,
                     });
                 }
@@ -797,6 +809,7 @@ impl App {
                     is_new: true,
                     pos,
                     focus_title: true,
+                    focus_note: false,
                     screen_pos: Pos2::ZERO,
                 });
             }
@@ -870,6 +883,31 @@ impl App {
             }
             Action::Complete(id) => {
                 let Some(mut t) = self.task(id).cloned() else { return };
+                if t.done_note.trim().is_empty() {
+                    // No note yet: open the task with the cursor in the note field.
+                    if let Some(ed) = self.editor.as_ref() {
+                        if !(ed.task.id == id && !ed.is_new) {
+                            self.apply(Action::SaveEditor, now_s);
+                        }
+                    }
+                    match self.editor.as_mut() {
+                        Some(ed) if ed.task.id == id && !ed.is_new => ed.focus_note = true,
+                        _ => {
+                            self.apply(Action::Open(id), now_s);
+                            if let Some(ed) = self.editor.as_mut() {
+                                ed.focus_note = true;
+                            }
+                        }
+                    }
+                    self.toast(
+                        i18n::t(
+                            "Erst eine Erledigungsnotiz schreiben (unten rechts), dann „Erledigt“.",
+                            "Write a completion note first (bottom right), then “Done”.",
+                        ),
+                        now_s,
+                    );
+                    return;
+                }
                 self.push_undo(tf!("„{}“ erledigt", "“{}” done", Self::short_title(&t)));
                 t.done = true;
                 t.done_at = Some(now);
@@ -882,6 +920,34 @@ impl App {
                     self.editor = None;
                 }
                 self.toast(tf!("„{}“ erledigt ✔", "“{}” done ✔", Self::short_title(&t)), now_s);
+            }
+            Action::CompleteEditor => {
+                let Some(ed) = self.editor.as_ref() else { return };
+                if ed.is_new || ed.task.done_note.trim().is_empty() {
+                    return;
+                }
+                let Some(old) = self.task(ed.task.id).cloned() else { return };
+                let Some(ed) = self.editor.take() else { return };
+                let mut t = ed.task;
+                if t.title.trim().is_empty() {
+                    t.title = i18n::t("Neue Aufgabe", "New task").into();
+                }
+                if old.scope != t.scope {
+                    t.scope_since = now;
+                }
+                t.done_note = t.done_note.trim().to_string();
+                self.push_undo(tf!("„{}“ erledigt", "“{}” done", Self::short_title(&t)));
+                t.done = true;
+                t.done_at = Some(now);
+                self.db.update(&t);
+                let (id, mark) = (t.id, t.mark);
+                let title = Self::short_title(&t);
+                if let Some(slot) = self.tasks.iter_mut().find(|x| x.id == id) {
+                    *slot = t;
+                }
+                self.propagate_mark(id, mark);
+                self.bodies.remove(&id);
+                self.toast(tf!("„{}“ erledigt ✔", "“{}” done ✔", title), now_s);
             }
             Action::Restore(id) => {
                 let Some(mut t) = self.task(id).cloned() else { return };
@@ -1053,6 +1119,7 @@ impl App {
             }
             Action::OpenResource(r) => self.open_resource(r, now_s),
             Action::RemoveResource(id, i) => self.remove_resource(id, i, now_s),
+            Action::RemoveDoneMail(id, i) => self.remove_done_mail(id, i, now_s),
             Action::OpenInCalendar(id) => {
                 let Some(t) = self.task(id).cloned() else { return };
                 let (title, ics, _, minutes) = Self::appointment(&t);
@@ -2183,7 +2250,12 @@ impl App {
                     actions.push(Action::Open(t.id));
                     ui.close();
                 }
-                if ui.button(i18n::t("Erledigt ✔", "Done ✔")).clicked() {
+                let done_label = if t.done_note.trim().is_empty() {
+                    i18n::t("Erledigt ✔ … (Notiz schreiben)", "Done ✔ … (write a note)")
+                } else {
+                    i18n::t("Erledigt ✔", "Done ✔")
+                };
+                if ui.button(done_label).clicked() {
                     actions.push(Action::Complete(t.id));
                     ui.close();
                 }
@@ -2294,6 +2366,8 @@ impl App {
         let settings = self.settings.clone();
         let mut rects: Vec<(&'static str, Rect)> = Vec::new();
         self.editor_rect = None;
+        self.done_note_rect = None;
+        let note_drop = matches!(self.drop_hover, Some((_, _, Some(links::DropTarget::DoneNote))));
         let viewer_open = self.mail_view.is_some() || self.event_view.is_some();
         // Main task (for a subtask) and open subtasks (for a main task) of the task shown.
         let rel = match self.editor.as_ref() {
@@ -2384,12 +2458,21 @@ impl App {
                                     column(ui, w_text, body_h, |ui| {
                                         editor_texts(ui, t, &mut ed.focus_title, actions, (body_h - 190.0).max(160.0))
                                     });
-                                    column(ui, w_set, body_h, |ui| editor_settings(ui, t, &settings, now));
-                                    column(ui, w_links, body_h, |ui| {
-                                        editor_links(ui, t, &rel, actions, &mut rects);
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                        editor_extras(ui, t, ed.is_new, &settings, now);
+                                    column(ui, w_set + gap + w_links, body_h, |ui| {
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            column(ui, w_set, 10.0, |ui| editor_settings(ui, t, &settings, now));
+                                            column(ui, w_links, 10.0, |ui| {
+                                                editor_links(ui, t, &rel, actions, &mut rects);
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                editor_extras(ui, t, ed.is_new, &settings, now);
+                                            });
+                                        });
+                                        if !ed.is_new {
+                                            ui.add_space(10.0);
+                                            editor_done_note(ui, t, &mut ed.focus_note, note_drop, actions, &mut rects, 170.0);
+                                        }
                                     });
                                 });
                             }
@@ -2409,6 +2492,10 @@ impl App {
                                         ui.add_space(6.0);
                                         ui.separator();
                                         editor_extras(ui, t, ed.is_new, &settings, now);
+                                        if !ed.is_new {
+                                            ui.add_space(10.0);
+                                            editor_done_note(ui, t, &mut ed.focus_note, note_drop, actions, &mut rects, 150.0);
+                                        }
                                     });
                                 });
                             }
@@ -2419,11 +2506,15 @@ impl App {
                                 editor_extras(ui, t, ed.is_new, &settings, now);
                                 ui.separator();
                                 editor_links(ui, t, &rel, actions, &mut rects);
+                                if !ed.is_new {
+                                    ui.add_space(10.0);
+                                    editor_done_note(ui, t, &mut ed.focus_note, note_drop, actions, &mut rects, 140.0);
+                                }
                             }
                         }
                     });
                 ui.separator();
-                // Footer: always visible.
+                // Footer: always visible. Left: save, right: delete.
                 ui.horizontal(|ui| {
                     let save = egui::Button::new(RichText::new(i18n::t("Speichern", "Save")).strong().color(Color32::WHITE))
                         .fill(Color32::from_rgb(52, 120, 220));
@@ -2441,16 +2532,12 @@ impl App {
                             {
                                 actions.push(Action::Delete(ed.task.id));
                             }
-                            let r = ui.button(i18n::t("Erledigt ✔", "Done ✔"));
-                            rects.push(("done", r.rect));
-                            if r.clicked() {
-                                actions.push(Action::Complete(ed.task.id));
-                            }
                         });
                     }
                 });
             });
         self.editor_rect = Some(shown.response.rect);
+        self.done_note_rect = rects.iter().find(|(k, _)| *k == "done_note_area").map(|(_, r)| *r);
         self.ui_rects.insert("editor", shown.response.rect);
         self.ui_rects.extend(rects);
         // Closing always saves; only a new task nothing was typed into is dropped.
@@ -2696,6 +2783,26 @@ impl App {
                                 if !t.summary.trim().is_empty() {
                                     ui.label(&t.summary);
                                 }
+                                if !t.done_note.trim().is_empty() {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(30, 52, 40))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(i18n::t("Erledigungsnotiz", "Completion note"))
+                                                    .small()
+                                                    .color(Color32::from_rgb(120, 200, 140)),
+                                            );
+                                            ui.label(&t.done_note);
+                                            if !t.done_mails.is_empty() {
+                                                ui.add_space(4.0);
+                                                links::done_mails_section(ui, &t.done_mails, t.id, true, actions);
+                                            }
+                                        });
+                                } else if !t.done_mails.is_empty() {
+                                    links::done_mails_section(ui, &t.done_mails, t.id, true, actions);
+                                }
                                 if !t.detail.trim().is_empty() {
                                     egui::CollapsingHeader::new(i18n::t("Detail", "Details"))
                                         .id_salt(("history_detail", t.id))
@@ -2727,7 +2834,10 @@ impl App {
                     for t in done {
                         ui.horizontal(|ui| {
                             dot(ui, urgency_color(t.urgency));
-                            ui.label(Self::short_title(t));
+                            let r = ui.label(Self::short_title(t));
+                            if !t.done_note.trim().is_empty() {
+                                r.on_hover_text(tf!("Notiz: {}", "Note: {}", t.done_note));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button(i18n::t("Löschen", "Delete")).clicked() {
                                     actions.push(Action::Purge(t.id));
@@ -2965,6 +3075,10 @@ impl App {
             let pick = self.tasks.iter().find(|t| t.title == which).or(self.tasks.first());
             if let Some(id) = pick.map(|t| t.id) {
                 self.apply(Action::Open(id), 0.0);
+            }
+            // A written completion note: CIRCLE_TODO_SHOT_NOTE="text".
+            if let (Ok(note), Some(ed)) = (std::env::var("CIRCLE_TODO_SHOT_NOTE"), self.editor.as_mut()) {
+                ed.task.done_note = note;
             }
         }
         // Pretend a web link was dropped on a remembered button or window:
@@ -3264,6 +3378,107 @@ fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui
     ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(width);
         add(ui);
+    });
+}
+
+/// The completion note under the settings: a large text field; "Erledigt" (below it,
+/// on the right) only works once something is written there.
+fn editor_done_note(
+    ui: &mut egui::Ui,
+    t: &mut Task,
+    focus_note: &mut bool,
+    drop_over: bool,
+    actions: &mut Vec<Action>,
+    rects: &mut Vec<(&'static str, Rect)>,
+    height: f32,
+) {
+    let top = ui.cursor().min;
+    let w = ui.available_width();
+    if t.done {
+        ui.label(
+            RichText::new(tf!("Erledigt am {}", "Done on {}", t.done_at.map(format_ts).unwrap_or_default()))
+                .strong()
+                .color(Color32::from_rgb(120, 200, 140)),
+        );
+    } else {
+        section_label(ui, i18n::t("Erledigungsnotiz – nötig für „Erledigt“", "Completion note – needed for “Done”"));
+    }
+    let row_h = ui.text_style_height(&egui::TextStyle::Body);
+    let rows = ((height / row_h).floor() as usize).max(3);
+    let id = egui::Id::new(("done_note", t.id));
+    let nr = egui::ScrollArea::vertical()
+        .id_salt(("done_note_scroll", t.id))
+        .max_height(height)
+        .min_scrolled_height(height)
+        .show(ui, |ui| {
+            ui.add_sized(
+                egui::vec2(w, height),
+                egui::TextEdit::multiline(&mut t.done_note)
+                    .id(id)
+                    .hint_text(i18n::t(
+                        "Was wurde gemacht? Ergebnis, Ablage, nächste Schritte …",
+                        "What was done? Result, where it is, next steps …",
+                    ))
+                    .desired_rows(rows)
+                    .desired_width(w),
+            )
+        })
+        .inner;
+    rects.push(("done_note", nr.rect));
+    if *focus_note {
+        nr.request_focus();
+        *focus_note = false;
+    }
+    // E-mails of the completion (dropped onto this area).
+    ui.add_space(4.0);
+    if t.done_mails.is_empty() {
+        ui.label(
+            RichText::new(i18n::t(
+                "E-Mails zur Erledigung (z. B. die Bestätigung) hierher ziehen – sie werden mit gespeichert.",
+                "Drag e-mails about the completion (e.g. the confirmation) here – they are saved with it.",
+            ))
+            .small()
+            .weak(),
+        );
+    } else {
+        links::done_mails_section(ui, &t.done_mails, t.id, false, actions);
+    }
+    let area = Rect::from_min_max(top, egui::pos2(top.x + w, ui.cursor().min.y));
+    rects.push(("done_note_area", area));
+    if drop_over {
+        ui.painter().rect_stroke(
+            area.expand(4.0),
+            6.0,
+            egui::Stroke::new(2.0, Color32::from_rgb(120, 200, 140)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    if t.done {
+        return;
+    }
+    let has_note = !t.done_note.trim().is_empty();
+    ui.add_space(6.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let btn = egui::Button::new(
+            RichText::new(i18n::t("Erledigt ✔", "Done ✔"))
+                .strong()
+                .color(if has_note { Color32::WHITE } else { Color32::GRAY }),
+        )
+        .min_size(egui::vec2(110.0, 26.0))
+        .fill(if has_note { Color32::from_rgb(46, 140, 80) } else { Color32::from_gray(60) });
+        let r = ui.add_enabled(has_note, btn);
+        let r = if has_note {
+            r.on_hover_text(i18n::t(
+                "Als erledigt markieren – Datum und Notiz werden gespeichert",
+                "Mark as done – date and note are saved",
+            ))
+        } else {
+            r.on_disabled_hover_text(i18n::t("Erst eine Erledigungsnotiz schreiben", "Write a completion note first"))
+        };
+        rects.push(("done", r.rect));
+        if r.clicked() {
+            actions.push(Action::CompleteEditor);
+        }
     });
 }
 
@@ -3796,6 +4011,10 @@ fn seed_demo(db: &Db) {
             t.parent = Some(p.id);
             t.done = done;
             t.done_at = done.then_some(now - 3600);
+            if done {
+                t.done_note = i18n::t("Zahlen aus dem Controlling geholt, liegen im Projektordner.", "Got the figures from controlling, saved in the project folder.").into();
+                t.done_mails = demo_resources(now).into_iter().filter(|r| r.kind == crate::model::ResKind::Mail).take(1).collect();
+            }
             db.insert(&t);
         }
     }
@@ -3823,6 +4042,7 @@ fn seed_history(db: &Db) {
             let done_at = (created + (1 + rnd(20)) * day).min(now - 3600);
             t.done = true;
             t.done_at = Some(done_at);
+            t.done_note = format!("Notiz {k}");
         } else if rnd(2) == 0 {
             t.due = Some(created + (2 + rnd(10)) * day);
         }

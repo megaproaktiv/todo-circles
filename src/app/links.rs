@@ -15,6 +15,8 @@ use crate::tf;
 pub(super) enum DropTarget {
     /// The open task window (also a task that isn't saved yet).
     Editor,
+    /// The completion-note area of the open task window: e-mails go to the completion.
+    DoneNote,
     Task(i64),
 }
 
@@ -239,6 +241,9 @@ pub fn open_external(target: &str) -> Result<(), String> {
 
 impl App {
     fn drop_target(&self, p: Pos2) -> Option<DropTarget> {
+        if self.editor.as_ref().map(|e| !e.is_new).unwrap_or(false) && self.done_note_rect.map(|r| r.expand(6.0).contains(p)).unwrap_or(false) {
+            return Some(DropTarget::DoneNote);
+        }
         if self.editor.is_some() && self.editor_rect.map(|r| r.contains(p)).unwrap_or(false) {
             return Some(DropTarget::Editor);
         }
@@ -300,6 +305,8 @@ impl App {
                         if res.kind == ResKind::Event {
                             self.event_view = Some(res.clone());
                         }
+                        // Only e-mails belong to the completion; anything else is a normal link.
+                        let target = if target == DropTarget::DoneNote && res.kind != ResKind::Mail { DropTarget::Editor } else { target };
                         self.attach(target, res, now_s)
                     }
                     Err(msg) => {
@@ -374,6 +381,10 @@ impl App {
 
     fn attach(&mut self, target: DropTarget, res: Resource, now_s: f64) {
         let id = match target {
+            DropTarget::DoneNote => {
+                self.attach_done_mail(res, now_s);
+                return;
+            }
             DropTarget::Task(id) => id,
             DropTarget::Editor => match self.editor.as_mut() {
                 Some(ed) if ed.is_new => {
@@ -409,11 +420,44 @@ impl App {
         self.toast(tf!("„{}“ verknüpft mit „{}“", "“{}” linked to “{}”", title, task_title), now_s);
     }
 
+    /// An e-mail dropped onto the completion note of the open task: stored right away.
+    fn attach_done_mail(&mut self, res: Resource, now_s: f64) {
+        let Some(id) = self.editor.as_ref().filter(|e| !e.is_new).map(|e| e.task.id) else { return };
+        let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return };
+        if task.done_mails.iter().any(|r| same(r, &res)) {
+            self.toast(i18n::t("Diese E-Mail hängt schon an der Erledigung.", "This e-mail is already attached to the completion."), now_s);
+            return;
+        }
+        self.push_undo(i18n::t("E-Mail zur Erledigung", "E-mail for the completion"));
+        let title = res.title.clone();
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.done_mails.push(res);
+            self.db.update(t);
+        }
+        self.sync_editor_resources();
+        self.toast(tf!("E-Mail „{}“ an die Erledigung gehängt", "E-mail “{}” attached to the completion", title), now_s);
+    }
+
+    pub(super) fn remove_done_mail(&mut self, id: i64, index: usize, now_s: f64) {
+        let Some(title) = self.task(id).and_then(|t| t.done_mails.get(index)).map(|r| r.title.clone()) else { return };
+        self.push_undo(tf!("E-Mail „{}“ entfernt", "E-mail “{}” removed", title));
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.done_mails.remove(index);
+            self.db.update(t);
+        }
+        self.sync_editor_resources();
+        self.toast(
+            tf!("E-Mail „{}“ entfernt – Strg+Z holt sie zurück", "E-mail “{}” removed – Ctrl+Z brings it back", title),
+            now_s,
+        );
+    }
+
     /// The open task window shows the stored links of its task.
     pub(super) fn sync_editor_resources(&mut self) {
         if let Some(ed) = self.editor.as_mut().filter(|e| !e.is_new) {
             if let Some(t) = self.tasks.iter().find(|t| t.id == ed.task.id) {
                 ed.task.resources = t.resources.clone();
+                ed.task.done_mails = t.done_mails.clone();
             }
         }
     }
@@ -464,6 +508,10 @@ impl App {
         };
         let text = match target {
             Some(DropTarget::Editor) => tf!("{} an diese Aufgabe hängen", "Attach {} to this task", what),
+            Some(DropTarget::DoneNote) => match kind {
+                HoverKind::Mail | HoverKind::Other => tf!("{} an die Erledigung hängen", "Attach {} to the completion", what),
+                _ => tf!("{} an diese Aufgabe hängen", "Attach {} to this task", what),
+            },
             Some(DropTarget::Task(id)) => {
                 let title = self.task(id).map(Self::short_title).unwrap_or_default();
                 tf!("{} an „{}“ hängen", "Attach {} to “{}”", what, title)
@@ -761,6 +809,36 @@ fn row_title(ui: &mut egui::Ui, title: &str, hover: String, buttons: usize) -> b
 fn small_icon_button(ui: &mut egui::Ui, text: &str, color: Color32, hover: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).size(15.0).strong().color(color)).min_size(egui::vec2(26.0, 22.0)))
         .on_hover_text(hover)
+}
+
+/// E-mails of a task's completion: subject (click to read), sender and date, and in the
+/// task window a button to remove one (undoable).
+pub fn done_mails_section(ui: &mut egui::Ui, mails: &[Resource], task_id: i64, readonly: bool, actions: &mut Vec<Action>) {
+    ui.vertical(|ui| {
+        for (i, r) in mails.iter().enumerate() {
+            ui.horizontal(|ui| {
+                kind_chip(ui, ResKind::Mail);
+                let hover = match &r.mail {
+                    Some(m) => tf!("Von {} · {} – klicken zum Lesen", "From {} · {} – click to read", m.from, m.date),
+                    None => i18n::t("Klicken zum Lesen", "Click to read").to_string(),
+                };
+                if row_title(ui, &r.title, hover, if readonly { 0 } else { 1 }) {
+                    actions.push(Action::OpenResource(r.clone()));
+                }
+                if !readonly
+                    && small_icon_button(
+                        ui,
+                        "×",
+                        Color32::from_rgb(255, 130, 130),
+                        i18n::t("E-Mail entfernen (Strg+Z holt sie zurück)", "Remove e-mail (Ctrl+Z brings it back)"),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::RemoveDoneMail(task_id, i));
+                }
+            });
+        }
+    });
 }
 
 /// The links block of the task window: links (open, remove) and, for a main task, its open

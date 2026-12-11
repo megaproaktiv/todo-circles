@@ -78,10 +78,15 @@ You can also open the task and switch the *Time frame* buttons, or right-click i
 
 ### 4. Finish a task
 
-**Click a circle** to open it and press **Done ✔**.
-The circle disappears from the rings; you will find it under *Edit › Completed tasks …*,
-where you can restore it or delete it for good.
-Right-click a circle for the same *Done ✔* shortcut, or *Delete*.
+**Click a circle** to open it, write a **completion note** in the large field below the settings
+(what was done, where the result is) and press **Done ✔**. Without a note *Done ✔* stays grey.
+The note and the date it was finished are saved with the task.
+E-mails about the completion (for example the customer's confirmation) can be dragged onto the
+note area; they are saved with the task and can be read in the task window and in the *History*.
+The circle disappears from the rings; you will find it, with its date and note, in the
+*History* and under *Edit › Completed tasks …*, where you can restore it or delete it for good.
+Right-click a circle for the same *Done ✔* shortcut, or *Delete*; without a note it opens the
+task with the cursor in the note field.
 
 | Open the task, press *Done ✔* | It is gone from the rings |
 |---|---|

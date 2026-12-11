@@ -2,6 +2,21 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 0.15.0 – 2026-12-11
+
+### Added
+- **Completion note:** the task window has a large note field under the settings and links.
+  *Done ✔* (below it, on the right) only works once something is written there. The note and the date the task was finished are
+  saved and shown in the history (and as a tooltip under *Completed tasks …*).
+- *Done* from the right-click menu or the ✔ of a subtask opens the task with the cursor in
+  the note field when it has no note yet.
+- **E-mails for the completion:** drag e-mails (e.g. from Outlook) onto the completion note area
+  of the task window; they are saved with the task (in the database, backups and exports), can
+  be read with a click in the task window and in the history, and removed with × (Ctrl+Z
+  brings them back). Other things dropped there become normal links of the task.
+- *Save* and *Delete* stay at the bottom of the task window.
+- Older databases and exports get the new field automatically (empty note).
+
 ## 0.14.0 – 2026-12-07
 
 ### Changed

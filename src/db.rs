@@ -63,7 +63,9 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             pinned INTEGER NOT NULL DEFAULT 0,
             link INTEGER,
             resources TEXT,
-            parent INTEGER
+            parent INTEGER,
+            done_note TEXT NOT NULL DEFAULT '',
+            done_mails TEXT
         );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -115,6 +117,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "tasks", "parent") {
         conn.execute("ALTER TABLE tasks ADD COLUMN parent INTEGER", [])?;
     }
+    if !has_column(conn, "tasks", "done_note") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN done_note TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !has_column(conn, "tasks", "done_mails") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN done_mails TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -128,8 +136,10 @@ fn read_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
     let link = if has_column(conn, "tasks", "link") { "link" } else { "NULL" };
     let resources = if has_column(conn, "tasks", "resources") { "resources" } else { "NULL" };
     let parent = if has_column(conn, "tasks", "parent") { "parent" } else { "NULL" };
+    let done_note = if has_column(conn, "tasks", "done_note") { "done_note" } else { "''" };
+    let done_mails = if has_column(conn, "tasks", "done_mails") { "done_mails" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, {due}, {mark}, {progress}, {size}, {pinned}, {link}, {resources}, {parent}
+        "SELECT id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, {due}, {mark}, {progress}, {size}, {pinned}, {link}, {resources}, {parent}, {done_note}, {done_mails}
          FROM tasks ORDER BY id"
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -153,6 +163,8 @@ fn read_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
             link: r.get::<_, Option<i64>>(16)?.map(Scope::from_i64),
             resources: res_from_sql(r.get(17)?),
             parent: r.get(18)?,
+            done_note: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
+            done_mails: res_from_sql(r.get(20)?),
         })
     })?;
     rows.collect()
@@ -268,8 +280,8 @@ impl Db {
 
     pub fn insert(&self, t: &Task) -> i64 {
         let _ = self.conn.execute(
-            "INSERT INTO tasks (title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            "INSERT INTO tasks (title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 t.title,
                 t.summary,
@@ -288,7 +300,9 @@ impl Db {
                 t.pinned as i64,
                 t.link.map(|s| s.to_i64()),
                 res_to_sql(&t.resources),
-                t.parent
+                t.parent,
+                t.done_note,
+                res_to_sql(&t.done_mails)
             ],
         );
         self.conn.last_insert_rowid()
@@ -297,7 +311,7 @@ impl Db {
     pub fn update(&self, t: &Task) {
         let _ = self.conn.execute(
             "UPDATE tasks SET title = ?2, abstract = ?3, detail = ?4, scope = ?5, importance = ?6,
-                 urgency = ?7, created = ?8, scope_since = ?9, done = ?10, done_at = ?11, due = ?12, mark = ?13, progress = ?14, size = ?15, pinned = ?16, link = ?17, resources = ?18, parent = ?19
+                 urgency = ?7, created = ?8, scope_since = ?9, done = ?10, done_at = ?11, due = ?12, mark = ?13, progress = ?14, size = ?15, pinned = ?16, link = ?17, resources = ?18, parent = ?19, done_note = ?20, done_mails = ?21
              WHERE id = ?1",
             params![
                 t.id,
@@ -318,7 +332,9 @@ impl Db {
                 t.pinned as i64,
                 t.link.map(|s| s.to_i64()),
                 res_to_sql(&t.resources),
-                t.parent
+                t.parent,
+                t.done_note,
+                res_to_sql(&t.done_mails)
             ],
         );
     }
@@ -333,8 +349,8 @@ impl Db {
         tx.execute("DELETE FROM tasks", []).map_err(|e| e.to_string())?;
         for t in tasks {
             tx.execute(
-                "INSERT INTO tasks (id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                "INSERT INTO tasks (id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     t.id,
                     t.title,
@@ -354,7 +370,9 @@ impl Db {
                 t.pinned as i64,
                 t.link.map(|s| s.to_i64()),
                 res_to_sql(&t.resources),
-                t.parent
+                t.parent,
+                t.done_note,
+                res_to_sql(&t.done_mails)
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -541,5 +559,63 @@ mod tests {
         db.replace_all(&tasks).unwrap();
         assert_eq!(db.load_tasks()[0].id, t.id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_note_and_date() {
+        let mut db = Db::open_memory();
+        let mut t = Task::new(Scope::Daily);
+        t.title = "Notiz".into();
+        t.id = db.insert(&t);
+        assert_eq!(db.load_tasks()[0].done_note, "");
+        t.done = true;
+        t.done_at = Some(1_765_000_000);
+        t.done_note = "Angebot verschickt, Ablage im Ordner".into();
+        db.update(&t);
+        let back = &db.load_tasks()[0];
+        assert!(back.done);
+        assert_eq!(back.done_at, Some(1_765_000_000));
+        assert_eq!(back.done_note, "Angebot verschickt, Ablage im Ordner");
+        db.replace_all(&[back.clone()]).unwrap();
+        assert_eq!(db.load_tasks()[0].done_note, "Angebot verschickt, Ablage im Ordner");
+        // JSON without the field (older export) still reads.
+        let json = serde_json::to_string(back).unwrap().replace(",\"done_note\":\"Angebot verschickt, Ablage im Ordner\"", "");
+        assert!(!json.contains("done_note"));
+        let old: Task = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.done_note, "");
+        assert!(old.done_mails.is_empty());
+        // Mails on the completion are stored with the task.
+        let mut m = back.clone();
+        m.done_mails.push(crate::model::Resource {
+            kind: crate::model::ResKind::Mail,
+            target: String::new(),
+            title: "Auftrag bestätigt".into(),
+            added: 1,
+            mail: Some(crate::model::MailCopy { subject: "Auftrag bestätigt".into(), body: "Danke".into(), ..Default::default() }),
+            event: None,
+        });
+        db.update(&m);
+        let got = &db.load_tasks()[0];
+        assert_eq!(got.done_mails.len(), 1);
+        assert_eq!(got.done_mails[0].mail.as_ref().unwrap().body, "Danke");
+        assert!(got.resources.is_empty());
+    }
+
+    #[test]
+    fn old_database_gets_note_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT '', abstract TEXT NOT NULL DEFAULT '',
+             detail TEXT NOT NULL DEFAULT '', scope INTEGER NOT NULL DEFAULT 0, importance INTEGER NOT NULL DEFAULT 1,
+             urgency INTEGER NOT NULL DEFAULT 2, created INTEGER NOT NULL, scope_since INTEGER NOT NULL,
+             done INTEGER NOT NULL DEFAULT 0, done_at INTEGER);
+             INSERT INTO tasks (title, created, scope_since) VALUES ('Alt', 1, 1);",
+        )
+        .unwrap();
+        assert_eq!(read_tasks(&conn).unwrap()[0].done_note, "");
+        init_schema(&conn).unwrap();
+        assert!(has_column(&conn, "tasks", "done_note"));
+        assert!(has_column(&conn, "tasks", "done_mails"));
+        assert_eq!(read_tasks(&conn).unwrap()[0].title, "Alt");
     }
 }
