@@ -189,6 +189,20 @@ own due time and description.
   small arrow pointing up next to its size, a main task with open subtasks a small circle with
   an arrow pointing down.
 
+### 14. Levels: work and private
+
+The two highlighted buttons next to the menus (*Beruflich*, *Privat*) switch between levels.
+Each level has its own circles, burn-down, history and tracking; new tasks go into the level
+shown. **Right-click a circle › Change level** moves it (with its subtasks) to another level.
+Names and the number of levels (1 to 3, names up to 16 characters) are set in *Settings*; a
+level with entries can't be removed.
+
+To start again from scratch, use **File › New database …** right after a backup (*File › Create
+backup now*), before changing anything else. The old database is kept in the *Archiv* folder.
+
+In the *History*, **Delete history …** removes the finished tasks of today, this week, this
+month or all of them, after you type the four-digit number shown. Ctrl+Z brings them back.
+
 ---
 
 ## More

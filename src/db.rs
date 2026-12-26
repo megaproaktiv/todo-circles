@@ -65,7 +65,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             resources TEXT,
             parent INTEGER,
             done_note TEXT NOT NULL DEFAULT '',
-            done_mails TEXT
+            done_mails TEXT,
+            level INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -123,6 +124,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "tasks", "done_mails") {
         conn.execute("ALTER TABLE tasks ADD COLUMN done_mails TEXT", [])?;
     }
+    if !has_column(conn, "tasks", "level") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN level INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     Ok(())
 }
 
@@ -138,8 +142,9 @@ fn read_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
     let parent = if has_column(conn, "tasks", "parent") { "parent" } else { "NULL" };
     let done_note = if has_column(conn, "tasks", "done_note") { "done_note" } else { "''" };
     let done_mails = if has_column(conn, "tasks", "done_mails") { "done_mails" } else { "NULL" };
+    let level = if has_column(conn, "tasks", "level") { "level" } else { "0" };
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, {due}, {mark}, {progress}, {size}, {pinned}, {link}, {resources}, {parent}, {done_note}, {done_mails}
+        "SELECT id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, {due}, {mark}, {progress}, {size}, {pinned}, {link}, {resources}, {parent}, {done_note}, {done_mails}, {level}
          FROM tasks ORDER BY id"
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -165,6 +170,7 @@ fn read_tasks(conn: &Connection) -> rusqlite::Result<Vec<Task>> {
             parent: r.get(18)?,
             done_note: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
             done_mails: res_from_sql(r.get(20)?),
+            level: r.get::<_, i64>(21)?.clamp(0, (crate::model::MAX_LEVELS - 1) as i64) as u8,
         })
     })?;
     rows.collect()
@@ -280,8 +286,8 @@ impl Db {
 
     pub fn insert(&self, t: &Task) -> i64 {
         let _ = self.conn.execute(
-            "INSERT INTO tasks (title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            "INSERT INTO tasks (title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails, level)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 t.title,
                 t.summary,
@@ -302,7 +308,8 @@ impl Db {
                 res_to_sql(&t.resources),
                 t.parent,
                 t.done_note,
-                res_to_sql(&t.done_mails)
+                res_to_sql(&t.done_mails),
+                t.level as i64
             ],
         );
         self.conn.last_insert_rowid()
@@ -311,7 +318,7 @@ impl Db {
     pub fn update(&self, t: &Task) {
         let _ = self.conn.execute(
             "UPDATE tasks SET title = ?2, abstract = ?3, detail = ?4, scope = ?5, importance = ?6,
-                 urgency = ?7, created = ?8, scope_since = ?9, done = ?10, done_at = ?11, due = ?12, mark = ?13, progress = ?14, size = ?15, pinned = ?16, link = ?17, resources = ?18, parent = ?19, done_note = ?20, done_mails = ?21
+                 urgency = ?7, created = ?8, scope_since = ?9, done = ?10, done_at = ?11, due = ?12, mark = ?13, progress = ?14, size = ?15, pinned = ?16, link = ?17, resources = ?18, parent = ?19, done_note = ?20, done_mails = ?21, level = ?22
              WHERE id = ?1",
             params![
                 t.id,
@@ -334,7 +341,8 @@ impl Db {
                 res_to_sql(&t.resources),
                 t.parent,
                 t.done_note,
-                res_to_sql(&t.done_mails)
+                res_to_sql(&t.done_mails),
+                t.level as i64
             ],
         );
     }
@@ -349,8 +357,8 @@ impl Db {
         tx.execute("DELETE FROM tasks", []).map_err(|e| e.to_string())?;
         for t in tasks {
             tx.execute(
-                "INSERT INTO tasks (id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                "INSERT INTO tasks (id, title, abstract, detail, scope, importance, urgency, created, scope_since, done, done_at, due, mark, progress, size, pinned, link, resources, parent, done_note, done_mails, level)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     t.id,
                     t.title,
@@ -372,7 +380,8 @@ impl Db {
                 res_to_sql(&t.resources),
                 t.parent,
                 t.done_note,
-                res_to_sql(&t.done_mails)
+                res_to_sql(&t.done_mails),
+                t.level as i64
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -419,6 +428,35 @@ impl Db {
             let _ = std::fs::remove_file(old);
         }
         Ok(Some(name))
+    }
+
+    /// Is the data (tasks and time tracking) the same as in the newest daily backup?
+    /// Ok(None): no backup yet (or picture mode); Ok(Some((file, unchanged))).
+    pub fn backup_state(&self) -> Result<Option<(String, bool)>, String> {
+        let Some(newest) = self
+            .list_backups()
+            .into_iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("todos-")).unwrap_or(false))
+        else {
+            return Ok(None);
+        };
+        let name = newest.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        let (tasks, _, track) = import_file(&newest)?;
+        let same_tasks = serde_json::to_value(&tasks).ok() == serde_json::to_value(self.load_tasks()).ok();
+        let same_track =
+            serde_json::to_value(track.unwrap_or_default()).ok() == serde_json::to_value(self.load_track()).ok();
+        Ok(Some((name, same_tasks && same_track)))
+    }
+
+    /// A copy of the whole database outside the rotating backups (folder "Archiv").
+    pub fn archive_copy(&self) -> Result<PathBuf, String> {
+        let Some(dir) = self.backup_dir.as_ref().and_then(|b| b.parent()).map(|d| d.join("Archiv")) else {
+            return Err(crate::i18n::t("Keine Datenbank-Datei (Bildmodus).", "No database file (picture mode).").to_string());
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let target = dir.join(format!("todos-bis-{}.db", chrono::Local::now().format("%Y-%m-%d-%H%M%S")));
+        self.vacuum_into(&target)?;
+        Ok(target)
     }
 
     pub fn list_backups(&self) -> Vec<PathBuf> {
@@ -558,6 +596,24 @@ mod tests {
         assert!(db.load_tasks().is_empty());
         db.replace_all(&tasks).unwrap();
         assert_eq!(db.load_tasks()[0].id, t.id);
+
+        // Levels are stored; "Neue Datenbank" needs a backup with nothing changed since.
+        let mut p = db.load_tasks()[0].clone();
+        p.level = 1;
+        db.update(&p);
+        assert_eq!(db.load_tasks()[0].level, 1);
+        assert!(!db.backup_state().unwrap().unwrap().1, "changed since the backup");
+        db.daily_backup(true).unwrap();
+        assert!(db.backup_state().unwrap().unwrap().1, "same as the backup");
+        db.add_track(p.id, "2026-12-01", 3);
+        assert!(!db.backup_state().unwrap().unwrap().1, "tracking counts as a change");
+        db.daily_backup(true).unwrap();
+        let archive = db.archive_copy().unwrap();
+        assert!(archive.exists());
+        let (archived, _, _) = import_file(&archive).unwrap();
+        assert_eq!(archived[0].level, 1);
+        db.replace_all(&[]).unwrap();
+        assert!(db.load_tasks().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

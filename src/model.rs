@@ -176,6 +176,9 @@ pub struct Task {
     /// E-mails dropped onto the completion note (kept as copies, like links).
     #[serde(default)]
     pub done_mails: Vec<Resource>,
+    /// Level ("Ebene", e.g. work or private) the task belongs to: index into `Settings::levels`.
+    #[serde(default)]
+    pub level: u8,
 }
 
 /// What a dragged-in link points to.
@@ -261,6 +264,7 @@ impl Task {
             parent: None,
             done_note: String::new(),
             done_mails: Vec::new(),
+            level: 0,
         }
     }
 }
@@ -293,6 +297,45 @@ pub struct Settings {
     pub capacity: [f32; 3],
     /// Per day / week / month: factor of each size step, [M = x·S, L = x·M, XL = x·L, XXL = x·XL].
     pub size_factors: [[f32; 4]; 3],
+    /// Names of the levels ("Ebenen"), 1 to 3, each at most 16 characters.
+    pub levels: Vec<String>,
+    /// The level shown (index into `levels`).
+    pub current_level: u8,
+}
+
+/// At most this many levels.
+pub const MAX_LEVELS: usize = 3;
+/// Longest level name, in characters.
+pub const LEVEL_NAME_MAX: usize = 16;
+
+pub fn default_levels() -> Vec<String> {
+    vec!["Beruflich".into(), "Privat".into()]
+}
+
+impl Settings {
+    /// Keeps the levels valid: 1 to 3 names of at most 16 characters, a valid current level.
+    pub fn fix_levels(&mut self) {
+        if self.levels.is_empty() {
+            self.levels = default_levels();
+        }
+        self.levels.truncate(MAX_LEVELS);
+        for l in self.levels.iter_mut() {
+            if l.chars().count() > LEVEL_NAME_MAX {
+                *l = l.chars().take(LEVEL_NAME_MAX).collect();
+            }
+        }
+        if self.current_level as usize >= self.levels.len() {
+            self.current_level = 0;
+        }
+    }
+
+    /// Shown name of a level (a placeholder when it was left empty).
+    pub fn level_name(&self, i: usize) -> String {
+        match self.levels.get(i).map(|s| s.trim()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => crate::tf!("Ebene {}", "Level {}", i + 1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +381,8 @@ impl Default for Settings {
             mark_labels: Default::default(),
             capacity: [10.0, 25.0, 60.0],
             size_factors: [[3.0; 4]; 3],
+            levels: default_levels(),
+            current_level: 0,
         }
     }
 }

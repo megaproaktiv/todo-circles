@@ -36,6 +36,9 @@ const ZONE_FILL: [Color32; 4] = [
 ];
 const ZONE_LINE: Color32 = Color32::from_rgb(88, 104, 150);
 const LABEL: Color32 = Color32::from_rgb(160, 174, 210);
+/// Colours of the level buttons (first, second, third level).
+const LEVEL_COLORS: [Color32; 3] =
+    [Color32::from_rgb(64, 140, 230), Color32::from_rgb(230, 140, 60), Color32::from_rgb(150, 110, 220)];
 const ACCENT: Color32 = Color32::from_rgb(255, 160, 72);
 
 /// Small random number generator (xorshift), enough for wandering bubbles.
@@ -82,7 +85,50 @@ enum MenuLink {
 
 struct UndoEntry {
     label: String,
+    /// All tasks of all levels before the change.
     snapshot: Vec<Task>,
+    /// Time tracking before the change (only kept by changes that touch it, e.g. a new database).
+    track: Option<Vec<db::TrackRow>>,
+}
+
+/// What "Verlauf löschen" removes: tasks finished today, this week, this month or all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistRange {
+    Today,
+    Week,
+    Month,
+    All,
+}
+
+impl HistRange {
+    const ALL: [HistRange; 4] = [HistRange::Today, HistRange::Week, HistRange::Month, HistRange::All];
+    fn label(self) -> &'static str {
+        match self {
+            HistRange::Today => i18n::t("Tag (heute)", "Day (today)"),
+            HistRange::Week => i18n::t("Woche (seit Montag)", "Week (since Monday)"),
+            HistRange::Month => i18n::t("Monat (seit dem 1.)", "Month (since the 1st)"),
+            HistRange::All => i18n::t("Alles", "Everything"),
+        }
+    }
+    /// Finished at or after this time (unix seconds).
+    fn since(self) -> i64 {
+        use chrono::Datelike;
+        let today = crate::model::now().date_naive();
+        let day = match self {
+            HistRange::Today => today,
+            HistRange::Week => today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64),
+            HistRange::Month => today.with_day(1).unwrap_or(today),
+            HistRange::All => return i64::MIN,
+        };
+        crate::model::local_ts(day, 0).unwrap_or(i64::MIN)
+    }
+}
+
+/// The "Verlauf löschen" dialog: chosen range, the random code to type, what was typed.
+struct PurgeDialog {
+    range: Option<HistRange>,
+    code: u16,
+    input: String,
 }
 
 enum Action {
@@ -129,6 +175,16 @@ enum Action {
     ImportPath(PathBuf),
     BackupNow,
     OpenBackupDir,
+    /// Show another level (work / private / …).
+    SetLevel(u8),
+    /// Move a task (with its subtasks) to another level (undoable).
+    MoveToLevel(i64, u8),
+    /// Remove a level that has no tasks; the levels after it move up.
+    RemoveLevel(u8),
+    /// Start with an empty database (only right after a backup; undoable).
+    NewDatabase,
+    /// Delete the finished tasks of the shown level in this range (undoable).
+    PurgeHistory(HistRange),
 }
 
 struct Geometry {
@@ -216,6 +272,12 @@ pub struct App {
     editor_rect: Option<Rect>,
     /// The completion-note area of the open task window (e-mails dropped here belong to the completion).
     done_note_rect: Option<Rect>,
+    /// Tasks of the other levels (`tasks` holds only the shown level's tasks).
+    others: Vec<Task>,
+    /// "Verlauf löschen" dialog, when open.
+    purge: Option<PurgeDialog>,
+    /// "Neue Datenbank" dialog, when open: newest backup and whether nothing changed since.
+    new_db: Option<Result<Option<(String, bool)>, String>>,
 }
 
 impl App {
@@ -260,6 +322,15 @@ impl App {
         i18n::set(settings.language);
         // Picture checks can pick the language: CIRCLE_TODO_LANG=en.
         let mut settings = settings;
+        settings.fix_levels();
+        // Picture checks of another level: CIRCLE_TODO_SHOT_LEVEL=1.
+        if screenshot.is_some() {
+            if let Some(l) = std::env::var("CIRCLE_TODO_SHOT_LEVEL").ok().and_then(|v| v.parse::<u8>().ok()) {
+                settings.current_level = l;
+                settings.fix_levels();
+            }
+        }
+        let (tasks, others): (Vec<Task>, Vec<Task>) = tasks.into_iter().partition(|t| t.level == settings.current_level);
         if screenshot.is_some() && std::env::var("CIRCLE_TODO_LANG").map(|v| v == "en").unwrap_or(false) {
             settings.language = Lang::En;
             i18n::set(Lang::En);
@@ -363,6 +434,15 @@ impl App {
             event_view: None,
             editor_rect: None,
             done_note_rect: None,
+            others,
+            purge: if screenshot_mode && std::env::var("CIRCLE_TODO_SHOT_PURGE").is_ok() {
+                // CIRCLE_TODO_SHOT_PURGE=typed also fills in the number.
+                let typed = std::env::var("CIRCLE_TODO_SHOT_PURGE").map(|v| v == "typed").unwrap_or(false);
+                Some(PurgeDialog { range: Some(HistRange::Month), code: 4821, input: if typed { "4821".into() } else { String::new() } })
+            } else {
+                None
+            },
+            new_db: None,
             mark_filter: if screenshot_mode && std::env::var("CIRCLE_TODO_SHOT_FILTER").is_ok() {
                 vec![MARK_COLORS[1], MARK_COLORS[3]]
             } else {
@@ -719,13 +799,50 @@ impl App {
     // ---------- changes (all undoable) ----------
 
     fn push_undo(&mut self, label: impl Into<String>) {
-        self.undo.push_back(UndoEntry {
-            label: label.into(),
-            snapshot: self.tasks.clone(),
-        });
+        self.push_undo_entry(label.into(), None);
+    }
+
+    fn push_undo_entry(&mut self, label: String, track: Option<Vec<db::TrackRow>>) {
+        self.undo.push_back(UndoEntry { label, snapshot: self.all_tasks(), track });
         while self.undo.len() > UNDO_DEPTH {
             self.undo.pop_front();
         }
+    }
+
+    /// Every task of every level, by id.
+    fn all_tasks(&self) -> Vec<Task> {
+        let mut all: Vec<Task> = self.tasks.iter().chain(self.others.iter()).cloned().collect();
+        all.sort_by_key(|t| t.id);
+        all
+    }
+
+    /// Takes a full task list (all levels) and keeps the shown level's tasks in `tasks`.
+    /// Tasks of a level that doesn't exist (e.g. from an import) get that level added.
+    fn set_all(&mut self, all: Vec<Task>) {
+        let need = all.iter().map(|t| t.level as usize + 1).max().unwrap_or(1).min(crate::model::MAX_LEVELS);
+        if self.settings.levels.len() < need {
+            while self.settings.levels.len() < need {
+                let n = self.settings.levels.len() + 1;
+                self.settings.levels.push(tf!("Ebene {}", "Level {}", n));
+            }
+            self.db.save_settings(&self.settings);
+        }
+        self.settings.fix_levels();
+        let cur = self.settings.current_level;
+        let (mine, rest): (Vec<Task>, Vec<Task>) = all.into_iter().partition(|t| t.level == cur);
+        self.tasks = mine;
+        self.others = rest;
+    }
+
+    /// Number of tasks (open and finished) per level.
+    fn level_counts(&self) -> Vec<usize> {
+        let mut c = vec![0usize; self.settings.levels.len().max(1)];
+        for t in self.tasks.iter().chain(self.others.iter()) {
+            if let Some(x) = c.get_mut(t.level as usize) {
+                *x += 1;
+            }
+        }
+        c
     }
 
     fn do_undo(&mut self, now_s: f64) {
@@ -733,10 +850,15 @@ impl App {
             self.toast(i18n::t("Nichts mehr rückgängig zu machen.", "Nothing left to undo."), now_s);
             return;
         };
-        self.tasks = entry.snapshot;
-        if let Err(e) = self.db.replace_all(&self.tasks) {
+        if let Err(e) = self.db.replace_all(&entry.snapshot) {
             self.toast(tf!("Speichern fehlgeschlagen: {e}", "Saving failed: {e}"), now_s);
         }
+        if let Some(rows) = entry.track {
+            if self.db.replace_track(&rows).is_ok() {
+                self.track = rows;
+            }
+        }
+        self.set_all(entry.snapshot);
         if let Some(ed) = &self.editor {
             if !ed.is_new && !self.tasks.iter().any(|t| t.id == ed.task.id && !t.done) {
                 self.editor = None;
@@ -804,8 +926,10 @@ impl App {
             }
             Action::Create(pos) => {
                 let scope = Scope::from_distance(pos.length());
+                let mut task = Task::new(scope);
+                task.level = self.settings.current_level;
                 self.editor = Some(Editor {
-                    task: Task::new(scope),
+                    task,
                     is_new: true,
                     pos,
                     focus_title: true,
@@ -1214,6 +1338,7 @@ impl App {
                 let Some(p) = self.task(pid).cloned() else { return };
                 self.push_undo(tf!("Teilaufgabe von „{}“ angelegt", "Subtask of “{}” created", Self::short_title(&p)));
                 let mut t = Task::new(Scope::Daily);
+                t.level = self.settings.current_level;
                 t.title = p.title.clone();
                 t.mark = p.mark;
                 t.importance = p.importance;
@@ -1247,7 +1372,7 @@ impl App {
                     .add_filter("JSON", &["json"])
                     .save_file()
                 {
-                    match self.db.export_json(&path, &self.tasks, &self.settings) {
+                    match self.db.export_json(&path, &self.all_tasks(), &self.settings) {
                         Ok(()) => self.toast(tf!("Exportiert: {}", "Exported: {}", path.display()), now_s),
                         Err(e) => self.toast(tf!("Export fehlgeschlagen: {e}", "Export failed: {e}"), now_s),
                     }
@@ -1284,16 +1409,23 @@ impl App {
                         }
                     }
                     self.push_undo("Import");
-                    self.tasks = tasks;
-                    if let Err(e) = self.db.replace_all(&self.tasks) {
+                    if let Err(e) = self.db.replace_all(&tasks) {
                         self.toast(tf!("Import fehlgeschlagen: {e}", "Import failed: {e}"), now_s);
                         return;
                     }
                     if let Some(s) = settings {
+                        // Files from before the levels keep this app's level names.
+                        let keep_levels = (self.settings.levels.clone(), self.settings.current_level);
                         self.settings = s;
+                        if self.settings.levels == crate::model::default_levels() && keep_levels.0.len() >= 2 {
+                            self.settings.levels = keep_levels.0;
+                        }
+                        self.settings.current_level = keep_levels.1;
+                        self.settings.fix_levels();
                         i18n::set(self.settings.language);
                         self.db.save_settings(&self.settings);
                     }
+                    self.set_all(tasks);
                     self.bodies.clear();
                     self.sync_bodies();
                     self.editor = None;
@@ -1305,16 +1437,205 @@ impl App {
                 }
                 Err(e) => self.toast(tf!("Import fehlgeschlagen: {e}", "Import failed: {e}"), now_s),
             },
-            Action::BackupNow => match self.db.daily_backup(true) {
-                Ok(Some(n)) => self.toast(tf!("Sicherung erstellt: {n}", "Backup created: {n}"), now_s),
-                Ok(None) => self.toast(i18n::t("Keine Sicherung im Bildmodus.", "No backups in picture mode."), now_s),
-                Err(e) => self.toast(tf!("Sicherung fehlgeschlagen: {e}", "Backup failed: {e}"), now_s),
-            },
+            Action::BackupNow => {
+                match self.db.daily_backup(true) {
+                    Ok(Some(n)) => self.toast(tf!("Sicherung erstellt: {n}", "Backup created: {n}"), now_s),
+                    Ok(None) => self.toast(i18n::t("Keine Sicherung im Bildmodus.", "No backups in picture mode."), now_s),
+                    Err(e) => self.toast(tf!("Sicherung fehlgeschlagen: {e}", "Backup failed: {e}"), now_s),
+                }
+                // The "Neue Datenbank" dialog checks again.
+                if self.new_db.is_some() {
+                    self.new_db = Some(self.db.backup_state());
+                }
+            }
             Action::OpenBackupDir => {
                 if let Some(dir) = self.db.backup_dir() {
                     let _ = std::fs::create_dir_all(dir);
                     open_folder(dir);
                 }
+            }
+            Action::SetLevel(l) => {
+                if l as usize >= self.settings.levels.len() || l == self.settings.current_level {
+                    return;
+                }
+                // An open task window is saved first.
+                if self.editor.is_some() {
+                    self.apply(Action::SaveEditor, now_s);
+                }
+                let all = self.all_tasks();
+                self.settings.current_level = l;
+                self.db.save_settings(&self.settings);
+                self.set_all(all);
+                self.bodies.clear();
+                self.ctx_target = None;
+                self.drag = None;
+                self.history_page = 0;
+                self.purge = None;
+                self.sync_bodies();
+            }
+            Action::MoveToLevel(id, l) => {
+                if l as usize >= self.settings.levels.len() || l == self.settings.current_level {
+                    return;
+                }
+                let Some(root) = self.task(id).cloned() else { return };
+                // The task and everything below it go together.
+                let mut ids = vec![id];
+                let mut i = 0;
+                while i < ids.len() {
+                    let p = ids[i];
+                    ids.extend(self.tasks.iter().filter(|t| t.parent == Some(p)).map(|t| t.id));
+                    i += 1;
+                }
+                let level_name = self.settings.level_name(l as usize);
+                self.push_undo(tf!("„{}“ → {}", "“{}” → {}", Self::short_title(&root), level_name));
+                let mut moved: Vec<Task> = Vec::new();
+                self.tasks.retain(|t| {
+                    if ids.contains(&t.id) {
+                        moved.push(t.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for mut t in moved {
+                    t.level = l;
+                    // A main task that stays behind isn't its main task any more; slots belong to a level.
+                    if t.id == id {
+                        t.parent = None;
+                    }
+                    t.pinned = false;
+                    t.link = None;
+                    self.db.update(&t);
+                    self.bodies.remove(&t.id);
+                    self.others.push(t);
+                }
+                if self.editor.as_ref().map(|e| ids.contains(&e.task.id)).unwrap_or(false) {
+                    self.editor = None;
+                }
+                let extra = ids.len() - 1;
+                let msg = if extra > 0 {
+                    tf!(
+                        "„{}“ und {} Teilaufgabe(n) sind jetzt in „{}“ – Strg+Z holt sie zurück.",
+                        "“{}” and {} subtask(s) are now in “{}” – Ctrl+Z brings them back.",
+                        Self::short_title(&root),
+                        extra,
+                        level_name
+                    )
+                } else {
+                    tf!(
+                        "„{}“ ist jetzt in „{}“ – Strg+Z holt sie zurück.",
+                        "“{}” is now in “{}” – Ctrl+Z brings it back.",
+                        Self::short_title(&root),
+                        level_name
+                    )
+                };
+                self.toast(msg, now_s);
+            }
+            Action::RemoveLevel(l) => {
+                let l = l as usize;
+                if self.settings.levels.len() <= 1 || l >= self.settings.levels.len() {
+                    return;
+                }
+                if self.level_counts().get(l).copied().unwrap_or(0) > 0 {
+                    self.toast(
+                        i18n::t(
+                            "In dieser Ebene sind noch Einträge – sie kann nicht gelöscht werden.",
+                            "This level still has entries – it can't be removed.",
+                        ),
+                        now_s,
+                    );
+                    return;
+                }
+                let name = self.settings.level_name(l);
+                let mut all = self.all_tasks();
+                for t in all.iter_mut().filter(|t| t.level as usize > l) {
+                    t.level -= 1;
+                    self.db.update(t);
+                }
+                self.settings.levels.remove(l);
+                let cur = self.settings.current_level as usize;
+                if cur > l {
+                    self.settings.current_level -= 1;
+                } else if cur == l {
+                    self.settings.current_level = 0;
+                }
+                self.settings.fix_levels();
+                self.db.save_settings(&self.settings);
+                // Older undo steps still know the old level numbers.
+                self.undo.clear();
+                self.set_all(all);
+                self.bodies.clear();
+                self.sync_bodies();
+                self.toast(tf!("Ebene „{}“ entfernt", "Level “{}” removed", name), now_s);
+            }
+            Action::NewDatabase => {
+                // Only right after a backup, with nothing changed since.
+                match self.db.backup_state() {
+                    Ok(Some((_, true))) => {}
+                    _ => {
+                        self.toast(
+                            i18n::t(
+                                "Erst eine Sicherung erstellen – danach nichts mehr ändern.",
+                                "Create a backup first – and change nothing after it.",
+                            ),
+                            now_s,
+                        );
+                        self.new_db = Some(self.db.backup_state());
+                        return;
+                    }
+                }
+                // An extra copy outside the rotating backups, so nothing is ever lost.
+                let archive = match self.db.archive_copy() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.toast(tf!("Archivkopie fehlgeschlagen: {e}", "Archive copy failed: {e}"), now_s);
+                        return;
+                    }
+                };
+                let track = self.db.load_track();
+                self.push_undo_entry(i18n::t("Neue Datenbank", "New database").to_string(), Some(track));
+                if let Err(e) = self.db.replace_all(&[]).and_then(|_| self.db.replace_track(&[])) {
+                    self.toast(tf!("Fehlgeschlagen: {e}", "Failed: {e}"), now_s);
+                    return;
+                }
+                self.tasks.clear();
+                self.others.clear();
+                self.track.clear();
+                self.track_residual.clear();
+                self.bodies.clear();
+                self.editor = None;
+                self.new_db = None;
+                self.toast(
+                    tf!(
+                        "Neue, leere Datenbank. Die bisherige liegt in {} – Strg+Z holt alles zurück.",
+                        "New, empty database. The old one is in {} – Ctrl+Z brings everything back.",
+                        archive.display()
+                    ),
+                    now_s,
+                );
+            }
+            Action::PurgeHistory(range) => {
+                let since = range.since();
+                let gone: Vec<i64> =
+                    self.tasks.iter().filter(|t| t.done && t.done_at.unwrap_or(t.created) >= since).map(|t| t.id).collect();
+                self.purge = None;
+                if gone.is_empty() {
+                    return;
+                }
+                self.push_undo(tf!("Verlauf gelöscht ({})", "History deleted ({})", gone.len()));
+                for id in &gone {
+                    self.db.delete(*id);
+                }
+                self.tasks.retain(|t| !gone.contains(&t.id));
+                self.history_page = 0;
+                self.toast(
+                    tf!(
+                        "{} erledigte Aufgabe(n) gelöscht – Strg+Z holt sie zurück.",
+                        "{} finished task(s) deleted – Ctrl+Z brings them back.",
+                        gone.len()
+                    ),
+                    now_s,
+                );
             }
         }
     }
@@ -2242,6 +2563,8 @@ impl App {
         };
         let ctx_pos = self.ctx_pos;
         let show_main = self.settings.show_main_slot;
+        let level_names: Vec<String> = (0..self.settings.levels.len()).map(|i| self.settings.level_name(i)).collect();
+        let cur_level = self.settings.current_level as usize;
         resp.context_menu(|ui| {
             if let Some(t) = &target {
                 ui.label(RichText::new(Self::short_title(t)).strong());
@@ -2341,6 +2664,18 @@ impl App {
                         }
                     }
                 });
+                if level_names.len() > 1 {
+                    ui.menu_button(i18n::t("Ebene wechseln", "Change level"), |ui| {
+                        for (i, name) in level_names.iter().enumerate() {
+                            let here = i == cur_level;
+                            let label = if here { tf!("{} (hier)", "{} (here)", name) } else { name.clone() };
+                            if ui.add_enabled(!here, egui::Button::new(label)).clicked() {
+                                actions.push(Action::MoveToLevel(t.id, i as u8));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 ui.separator();
                 if ui.button(RichText::new(i18n::t("Löschen", "Delete")).color(Color32::from_rgb(255, 120, 120))).clicked() {
                     actions.push(Action::Delete(t.id));
@@ -2566,7 +2901,7 @@ impl App {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
+    fn settings_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let mut open = self.show_settings;
         let mut changed = false;
         let location = match &self.db.path {
@@ -2574,6 +2909,7 @@ impl App {
             None => i18n::t("nur im Arbeitsspeicher (Bildmodus)", "in memory only (picture mode)").to_string(),
         };
         let backups = self.db.list_backups().len();
+        let level_counts = self.level_counts();
         let s = &mut self.settings;
         egui::Window::new(i18n::t("Einstellungen", "Settings")).id(egui::Id::new("settings_window"))
             .collapsible(false)
@@ -2590,6 +2926,58 @@ impl App {
                         }
                     }
                 });
+                ui.separator();
+                // Levels: 1 to 3, names up to 16 characters; a level with entries can't be removed.
+                ui.label(RichText::new(i18n::t("Ebenen", "Levels")).strong());
+                ui.label(
+                    RichText::new(i18n::t(
+                        "Jede Ebene hat eigene Kreise, Burn-down, Verlauf und Tracking. Eine Ebene mit Einträgen kann nicht gelöscht werden.",
+                        "Each level has its own circles, burn-down, history and tracking. A level with entries can't be removed.",
+                    ))
+                    .small()
+                    .weak(),
+                );
+                let n = s.levels.len();
+                egui::Grid::new("levels").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                    for i in 0..n {
+                        let (r, g, b) = {
+                            let c = LEVEL_COLORS[i % LEVEL_COLORS.len()];
+                            (c.r(), c.g(), c.b())
+                        };
+                        dot(ui, Color32::from_rgb(r, g, b));
+                        let resp = ui.add_sized(
+                            [170.0, 22.0],
+                            egui::TextEdit::singleline(&mut s.levels[i])
+                                .char_limit(crate::model::LEVEL_NAME_MAX)
+                                .hint_text(tf!("Ebene {}", "Level {}", i + 1)),
+                        );
+                        changed |= resp.changed();
+                        let count = level_counts.get(i).copied().unwrap_or(0);
+                        ui.label(RichText::new(tf!("{} Einträge", "{} entries", count)).small().weak());
+                        let can = n > 1 && count == 0;
+                        let x = ui.add_enabled(can, egui::Button::new(RichText::new("×").color(Color32::from_rgb(255, 120, 120))));
+                        let x = if can {
+                            x.on_hover_text(i18n::t("Ebene entfernen", "Remove level"))
+                        } else if n <= 1 {
+                            x.on_disabled_hover_text(i18n::t("Mindestens eine Ebene bleibt", "At least one level stays"))
+                        } else {
+                            x.on_disabled_hover_text(i18n::t(
+                                "Noch Einträge in dieser Ebene – erst per Rechtsklick › Ebene wechseln verschieben oder Datei › Neue Datenbank anlegen",
+                                "This level still has entries – move them (right-click › Change level) or use File › New database",
+                            ))
+                        };
+                        if x.clicked() {
+                            actions.push(Action::RemoveLevel(i as u8));
+                        }
+                        ui.end_row();
+                    }
+                });
+                if n < crate::model::MAX_LEVELS
+                    && ui.button(i18n::t("+ Ebene hinzufügen", "+ Add level")).clicked()
+                {
+                    s.levels.push(tf!("Ebene {}", "Level {}", n + 1));
+                    changed = true;
+                }
                 ui.separator();
                 ui.label(RichText::new(i18n::t("Wachstum", "Growth")).strong());
                 ui.label(
@@ -2670,6 +3058,8 @@ impl App {
                     s.mark_labels = keep.mark_labels;
                     s.view = keep.view;
                     s.period = keep.period;
+                    s.levels = keep.levels;
+                    s.current_level = keep.current_level;
                     changed = true;
                 }
                 ui.separator();
@@ -2689,6 +3079,171 @@ impl App {
             self.db.save_settings(&self.settings);
         }
         self.show_settings = open;
+    }
+
+    /// "Verlauf löschen": pick day / week / month / everything, then type the random
+    /// four-digit number shown to really delete.
+    fn purge_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dlg) = self.purge.as_mut() else { return };
+        let level = self.settings.level_name(self.settings.current_level as usize);
+        let counts: Vec<usize> = HistRange::ALL
+            .iter()
+            .map(|r| {
+                let since = r.since();
+                self.tasks.iter().filter(|t| t.done && t.done_at.unwrap_or(t.created) >= since).count()
+            })
+            .collect();
+        let mut close = false;
+        let mut confirm = None;
+        let mut rects: Vec<(&'static str, Rect)> = Vec::new();
+        egui::Modal::new(egui::Id::new("purge_history")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(tf!("Verlauf löschen – {}", "Delete history – {}", level)).size(18.0).strong());
+            ui.label(
+                RichText::new(i18n::t(
+                    "Welche erledigten Aufgaben dieser Ebene sollen gelöscht werden?",
+                    "Which finished tasks of this level should be deleted?",
+                ))
+                .weak(),
+            );
+            ui.add_space(6.0);
+            for (k, r) in HistRange::ALL.iter().enumerate() {
+                let sel = dlg.range == Some(*r);
+                let resp = ui.selectable_label(sel, tf!("{}  –  {} Aufgabe(n)", "{}  –  {} task(s)", r.label(), counts[k]));
+                if k == 2 {
+                    rects.push(("purge_month", resp.rect));
+                }
+                if resp.clicked() {
+                    dlg.range = Some(*r);
+                    dlg.input.clear();
+                }
+            }
+            if let Some(r) = dlg.range {
+                let k = HistRange::ALL.iter().position(|x| *x == r).unwrap_or(0);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(i18n::t("Zum Bestätigen diese Zahl eingeben:", "To confirm, type this number:"));
+                    ui.label(RichText::new(format!("{}", dlg.code)).size(22.0).strong().monospace().color(Color32::from_rgb(255, 200, 90)));
+                });
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut dlg.input)
+                        .char_limit(4)
+                        .desired_width(90.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("0000"),
+                );
+                rects.push(("purge_input", te.rect));
+                let ok = dlg.input.trim() == dlg.code.to_string() && counts[k] > 0;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let del = ui.add_enabled(
+                        ok,
+                        egui::Button::new(
+                            RichText::new(tf!("{} Aufgabe(n) löschen", "Delete {} task(s)", counts[k])).strong().color(Color32::WHITE),
+                        )
+                        .fill(if ok { Color32::from_rgb(190, 60, 60) } else { Color32::from_gray(60) }),
+                    );
+                    rects.push(("purge_delete", del.rect));
+                    if del.clicked() {
+                        confirm = Some(r);
+                    }
+                    if counts[k] == 0 {
+                        ui.label(RichText::new(i18n::t("Nichts zu löschen.", "Nothing to delete.")).weak());
+                    } else {
+                        ui.label(RichText::new(i18n::t("Strg+Z holt sie zurück.", "Ctrl+Z brings them back.")).small().weak());
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui.button(i18n::t("Abbrechen", "Cancel")).clicked() {
+                    close = true;
+                }
+            });
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                close = true;
+            }
+        });
+        self.ui_rects.extend(rects);
+        if let Some(r) = confirm {
+            actions.push(Action::PurgeHistory(r));
+        } else if close {
+            self.purge = None;
+        }
+    }
+
+    /// "Neue Datenbank": only possible when the newest backup holds exactly the current data.
+    fn new_db_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(state) = self.new_db.clone() else { return };
+        let mut close = false;
+        let mut backup = false;
+        egui::Modal::new(egui::Id::new("new_database")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(i18n::t("Neue Datenbank anlegen", "New database")).size(18.0).strong());
+            ui.label(i18n::t(
+                "Fängt mit einer leeren Datenbank neu an: alle Aufgaben aller Ebenen, der Verlauf und die Zeiterfassung werden geleert. Ebenen und Einstellungen bleiben.",
+                "Starts again with an empty database: all tasks of all levels, the history and the time tracking are emptied. Levels and settings stay.",
+            ));
+            ui.label(
+                RichText::new(i18n::t(
+                    "Damit nichts verloren geht, geht das nur direkt nach einer Sicherung. Die bisherige Datenbank wird zusätzlich im Ordner „Archiv“ abgelegt.",
+                    "So nothing is lost, this only works right after a backup. The old database is also kept in the “Archiv” folder.",
+                ))
+                .small()
+                .weak(),
+            );
+            ui.add_space(8.0);
+            let ready = matches!(state, Ok(Some((_, true))));
+            let (text, col) = match &state {
+                Ok(Some((name, true))) => (
+                    tf!("✔ Sicherung {} – seitdem nichts geändert.", "✔ Backup {} – nothing changed since.", name),
+                    Color32::from_rgb(120, 200, 140),
+                ),
+                Ok(Some((name, false))) => (
+                    tf!(
+                        "Seit der letzten Sicherung ({}) wurde etwas geändert. Erst sichern.",
+                        "Something changed since the last backup ({}). Back up first.",
+                        name
+                    ),
+                    Color32::from_rgb(255, 190, 90),
+                ),
+                Ok(None) => (
+                    i18n::t("Noch keine Sicherung vorhanden. Erst sichern.", "No backup yet. Back up first.").to_string(),
+                    Color32::from_rgb(255, 190, 90),
+                ),
+                Err(e) => (tf!("Sicherung nicht lesbar: {e}", "Backup not readable: {e}"), Color32::from_rgb(255, 130, 130)),
+            };
+            ui.label(RichText::new(text).color(col));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if !ready && ui.button(i18n::t("Jetzt sichern", "Back up now")).clicked() {
+                    backup = true;
+                }
+                let go = ui.add_enabled(
+                    ready,
+                    egui::Button::new(RichText::new(i18n::t("Neue Datenbank anlegen", "Create new database")).strong().color(Color32::WHITE))
+                        .fill(if ready { Color32::from_rgb(190, 60, 60) } else { Color32::from_gray(60) }),
+                );
+                if go.clicked() {
+                    actions.push(Action::NewDatabase);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(i18n::t("Abbrechen", "Cancel")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                close = true;
+            }
+        });
+        if backup {
+            actions.push(Action::BackupNow);
+        }
+        if close {
+            self.new_db = None;
+        }
     }
 
     /// History: the finished tasks, newest first, 10 per page.
@@ -2712,6 +3267,20 @@ impl App {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(i18n::t("Verlauf – erledigte Aufgaben", "History – finished tasks")).size(18.0).strong());
+                    let del = ui
+                        .add_enabled(
+                            !done.is_empty(),
+                            egui::Button::new(RichText::new(i18n::t("Verlauf löschen …", "Delete history …")).color(Color32::from_rgb(255, 130, 130))),
+                        )
+                        .on_hover_text(i18n::t(
+                            "Erledigte Aufgaben dieser Ebene löschen: Tag, Woche, Monat oder alles",
+                            "Delete this level's finished tasks: day, week, month or everything",
+                        ));
+                    self.ui_rects.insert("history_delete", del.rect);
+                    if del.clicked() {
+                        let code = 1000 + ((self.rng.f32() * 9000.0) as u16).min(8999);
+                        self.purge = Some(PurgeDialog { range: None, code, input: String::new() });
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(page + 1 < pages, egui::Button::new("»")).on_hover_text(i18n::t("Letzte Seite", "Last page")).clicked() {
                             self.history_page = pages - 1;
@@ -2931,6 +3500,18 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
+                    if ui
+                        .button(i18n::t("Neue Datenbank anlegen …", "New database …"))
+                        .on_hover_text(i18n::t(
+                            "Mit einer leeren Datenbank neu anfangen – nur direkt nach einer Sicherung",
+                            "Start again with an empty database – only right after a backup",
+                        ))
+                        .clicked()
+                    {
+                        self.new_db = Some(self.db.backup_state());
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(i18n::t("Beenden", "Quit")).clicked() {
                         self.quitting = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2989,6 +3570,30 @@ impl App {
                 if ui.button(i18n::t("Hilfe", "Help")).clicked() {
                     self.show_help = !self.show_help;
                 }
+                ui.separator();
+                // Levels (work / private / …): one is always selected; clicking another switches.
+                for i in 0..self.settings.levels.len() {
+                    let sel = self.settings.current_level as usize == i;
+                    let accent = LEVEL_COLORS[i % LEVEL_COLORS.len()];
+                    let btn = egui::Button::new(
+                        RichText::new(self.settings.level_name(i)).size(14.0).strong().color(if sel { Color32::WHITE } else { accent }),
+                    )
+                    .min_size(egui::vec2(70.0, 20.0))
+                    .fill(if sel { accent.gamma_multiply(0.85) } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::new(1.5, accent))
+                    .corner_radius(10);
+                    let r = ui.add(btn).on_hover_text(if sel {
+                        i18n::t("Diese Ebene wird gezeigt", "This level is shown")
+                    } else {
+                        i18n::t("Zu dieser Ebene wechseln", "Switch to this level")
+                    });
+                    if r.clicked() && !sel {
+                        actions.push(Action::SetLevel(i as u8));
+                    }
+                    if i == 1 {
+                        self.ui_rects.insert("level_1", r.rect);
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // View switch (rightmost; right-to-left layout, so reversed).
@@ -2999,7 +3604,11 @@ impl App {
                         }
                     }
                     ui.separator();
-                    let btn = egui::Button::new(tf!("Rückgängig ({})", "Undo ({})", self.undo.len()));
+                    let btn = egui::Button::new(if ui.available_width() > 260.0 {
+                        tf!("Rückgängig ({})", "Undo ({})", self.undo.len())
+                    } else {
+                        tf!("Zurück ({})", "Undo ({})", self.undo.len())
+                    });
                     let hover = match self.undo.back() {
                         Some(e) => tf!("Strg+Z: {}", "Ctrl+Z: {}", e.label),
                         None => i18n::t("Nichts rückgängig zu machen", "Nothing to undo").into(),
@@ -3018,11 +3627,41 @@ impl App {
                         }
                         ui.label(RichText::new(i18n::t("Balken:", "Bars:")).color(LABEL));
                     } else {
-                        for (i, s) in Scope::ALL.iter().enumerate().rev() {
-                            let n = self.tasks.iter().filter(|t| !t.done && t.scope == *s).count();
-                            ui.label(RichText::new(format!("{} {}", s.label(), n)).color(LABEL));
-                            if i > 0 {
-                                ui.label(RichText::new("·").weak());
+                        // Open tasks per ring: full names, initials when the bar is narrow, or nothing.
+                        let counts: Vec<(String, String, usize)> = Scope::ALL
+                            .iter()
+                            .map(|s| {
+                                let l = s.label().to_string();
+                                let short: String = l.chars().take(1).collect();
+                                (l, short, self.tasks.iter().filter(|t| !t.done && t.scope == *s).count())
+                            })
+                            .collect();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let gap = ui.spacing().item_spacing.x;
+                        let width_of = |long: bool| -> f32 {
+                            let text: Vec<String> =
+                                counts.iter().map(|(l, s, n)| format!("{} {}", if long { l } else { s }, n)).collect();
+                            let w: f32 = text
+                                .iter()
+                                .map(|t| ui.fonts(|f| f.layout_no_wrap(t.clone(), font.clone(), LABEL).size().x))
+                                .sum();
+                            w + ui.fonts(|f| f.layout_no_wrap("·".into(), font.clone(), LABEL).size().x) * 3.0 + gap * 7.0 + 4.0
+                        };
+                        let avail = ui.available_width();
+                        let long = if avail >= width_of(true) {
+                            Some(true)
+                        } else if avail >= width_of(false) {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let Some(long) = long {
+                            for (i, (l, s, n)) in counts.iter().enumerate().rev() {
+                                ui.label(RichText::new(format!("{} {}", if long { l } else { s }, n)).color(LABEL))
+                                    .on_hover_text(format!("{l}: {n}"));
+                                if i > 0 {
+                                    ui.label(RichText::new("·").weak());
+                                }
                             }
                         }
                     }
@@ -3075,6 +3714,17 @@ impl App {
             let pick = self.tasks.iter().find(|t| t.title == which).or(self.tasks.first());
             if let Some(id) = pick.map(|t| t.id) {
                 self.apply(Action::Open(id), 0.0);
+            }
+            // The "Neue Datenbank" dialog: CIRCLE_TODO_SHOT_NEWDB=1.
+            if std::env::var("CIRCLE_TODO_SHOT_NEWDB").is_ok() {
+                self.new_db = Some(self.db.backup_state());
+            }
+            // Move a task to the second level (like right-click › Ebene wechseln): CIRCLE_TODO_SHOT_MOVE="title".
+            if let Ok(title) = std::env::var("CIRCLE_TODO_SHOT_MOVE") {
+                self.editor = None;
+                if let Some(id) = self.tasks.iter().find(|t| t.title == title).map(|t| t.id) {
+                    self.apply(Action::MoveToLevel(id, 1), 0.0);
+                }
             }
             // A written completion note: CIRCLE_TODO_SHOT_NOTE="text".
             if let (Ok(note), Some(ed)) = (std::env::var("CIRCLE_TODO_SHOT_NOTE"), self.editor.as_mut()) {
@@ -3339,7 +3989,7 @@ impl eframe::App for App {
         self.event_window(ctx, now_s);
         self.drop_hint(ctx);
         if self.show_settings {
-            self.settings_window(ctx);
+            self.settings_window(ctx, &mut actions);
         }
         if self.show_done {
             self.done_window(ctx, &mut actions);
@@ -3347,6 +3997,8 @@ impl eframe::App for App {
         if self.show_help {
             self.help_window(ctx);
         }
+        self.purge_window(ctx, &mut actions);
+        self.new_db_window(ctx, &mut actions);
 
         for a in actions {
             self.apply(a, now_s);
@@ -4017,6 +4669,20 @@ fn seed_demo(db: &Db) {
             }
             db.insert(&t);
         }
+    }
+    // A few tasks of the second level (private).
+    for (title, scope, imp, urg) in [
+        ("Geschenk für Oma", Scope::Daily, 0u8, 0u8),
+        ("Fahrrad reparieren", Scope::Weekly, 1, 2),
+        ("Urlaub planen", Scope::Monthly, 0, 3),
+        ("Keller entrümpeln", Scope::Someday, 2, 3),
+    ] {
+        let mut t = Task::new(scope);
+        t.title = title.into();
+        t.importance = imp;
+        t.urgency = urg;
+        t.level = 1;
+        db.insert(&t);
     }
 }
 

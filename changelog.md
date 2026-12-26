@@ -2,6 +2,29 @@
 
 All notable changes to Circle-ToDo. Dates are given where the release date is known.
 
+## 1.0.0 – 2026-12-26
+
+### Added
+- **Levels (Ebenen)**, e.g. *Beruflich* and *Privat*: two highlighted buttons in the menu bar,
+  next to the menus. One is always selected; clicking the other switches to it. Each level has
+  its own circles, burn-down, history and time tracking.
+- Names of the levels in *Settings › Levels*: 1, 2 or 3 levels, each name up to 16 characters.
+  A level can only be removed when it has no entries (open or finished).
+- **Right-click › Change level** moves a task, with all its subtasks, to another level
+  (Ctrl+Z brings it back).
+- **File › New database …**: start again with an empty database (all levels, history and
+  tracking emptied; levels and settings stay). Only possible right after a backup with nothing
+  changed since; the old database is also kept in the *Archiv* folder next to the backups, and
+  Ctrl+Z brings everything back.
+- **History › Delete history …**: choose day (today), week (since Monday), month (since the 1st)
+  or everything, then type the random four-digit number shown. Only the shown level; Ctrl+Z
+  brings the tasks back.
+
+### Changed
+- Existing tasks are in the first level (*Beruflich*). Older databases and exports are taken
+  over automatically.
+- In a narrow window the menu bar shortens the ring counters and the undo button.
+
 ## 0.15.1 – 2026-12-11
 
 ### Changed

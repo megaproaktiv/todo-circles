@@ -348,6 +348,7 @@ impl App {
         use chrono::{Datelike, TimeZone, Timelike};
         use crate::model::{Scope, Task};
         let mut t = Task::new(scope);
+        t.level = self.settings.current_level;
         t.title = res.title.clone();
         if let Some(m) = &res.mail {
             t.summary = tf!("E-Mail von {}", "E-mail from {}", m.from);

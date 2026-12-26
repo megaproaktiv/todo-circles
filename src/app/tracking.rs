@@ -80,7 +80,13 @@ impl App {
     fn track_sum(&self, from: NaiveDate, to: NaiveDate) -> Vec<(i64, i64)> {
         let (a, b) = (day_key(from), day_key(to));
         let mut sums: Vec<(i64, i64)> = Vec::new();
-        for r in self.track.iter().filter(|r| r.day >= a && r.day <= b) {
+        // Only the shown level: time of tasks in other levels isn't listed here.
+        for r in self
+            .track
+            .iter()
+            .filter(|r| r.day >= a && r.day <= b)
+            .filter(|r| !self.others.iter().any(|t| t.id == r.task_id))
+        {
             match sums.iter_mut().find(|(id, _)| *id == r.task_id) {
                 Some((_, m)) => *m += r.minutes,
                 None => sums.push((r.task_id, r.minutes)),
